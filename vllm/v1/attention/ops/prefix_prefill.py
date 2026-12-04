@@ -1016,6 +1016,9 @@ def context_attention_fwd(
 
         if on_rdna():
             BLOCK_M, BLOCK_N, TRITON_BLOCK_SIZE, num_unroll_cache = 64, 32, 16, 1
+    elif current_platform.is_cuda() and not current_platform.has_device_capability(70):
+        # Pascal caps shared memory at 48KiB; the default config needs 64KiB
+        BLOCK_M, BLOCK_N, TRITON_BLOCK_SIZE = 64, 32, 16
 
     num_unroll_cache = 4
     # Unroll 4 spills above head size 128 on gfx942; it only repays that past 2 GiB.

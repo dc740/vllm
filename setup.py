@@ -1571,6 +1571,11 @@ if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
+    if any(
+        arch.strip().startswith("6.")
+        for arch in os.environ.get("TORCH_CUDA_ARCH_LIST", "").replace(";", " ").split()
+    ):
+        ext_modules.append(CMakeExtension(name="vllm._pascal_C"))
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")

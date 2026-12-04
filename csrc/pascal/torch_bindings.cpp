@@ -1,0 +1,28 @@
+// Pascal paged-attention op registrations.
+#include <torch/library.h>
+
+#include "core/registration.h"
+#include "pascal_ops.h"
+
+TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
+  ops.def(
+      "paged_attention_v1(Tensor! out, Tensor query, Tensor key_cache, "
+      "Tensor value_cache, int num_kv_heads, float scale, Tensor block_tables, "
+      "Tensor seq_lens, int block_size, int max_seq_len, Tensor? alibi_slopes, "
+      "str kv_cache_dtype, Tensor k_scale, Tensor v_scale, int tp_rank, "
+      "int blocksparse_local_blocks, int blocksparse_vert_stride, "
+      "int blocksparse_block_size, int blocksparse_head_sliding_step) -> ()");
+  ops.impl("paged_attention_v1", torch::kCUDA, &paged_attention_v1);
+
+  ops.def(
+      "paged_attention_v2(Tensor! out, Tensor! exp_sums, Tensor! max_logits, "
+      "Tensor! tmp_out, Tensor query, Tensor key_cache, Tensor value_cache, "
+      "int num_kv_heads, float scale, Tensor block_tables, Tensor seq_lens, "
+      "int block_size, int max_seq_len, Tensor? alibi_slopes, "
+      "str kv_cache_dtype, Tensor k_scale, Tensor v_scale, int tp_rank, "
+      "int blocksparse_local_blocks, int blocksparse_vert_stride, "
+      "int blocksparse_block_size, int blocksparse_head_sliding_step) -> ()");
+  ops.impl("paged_attention_v2", torch::kCUDA, &paged_attention_v2);
+}
+
+REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
