@@ -1703,7 +1703,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 endif()
 
-# Legacy paged-attention decode kernels retained for pre-Volta NVIDIA GPUs.
+# Legacy paged-attention decode kernels and the W8A16 decode linear kernel,
+# retained for pre-Volta NVIDIA GPUs.
 # Unlike the stable-ABI extensions this module uses normal torch C++ types, so
 # it is intentionally a Pascal-only CUDA target.
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1712,7 +1713,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     message(STATUS "Enabling Pascal paged-attention extension for archs: ${CUDA_PASCAL_ONLY_ARCHS}")
     set(VLLM_PASCAL_EXT_SRC
       "csrc/attention/paged_attention_v1.cu"
-      "csrc/attention/paged_attention_v2.cu")
+      "csrc/attention/paged_attention_v2.cu"
+      "csrc/pascal/w8a16_gemm.cu")
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_PASCAL_EXT_SRC}"
       CUDA_ARCHS "${CUDA_ARCHS}")

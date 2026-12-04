@@ -2716,6 +2716,16 @@ def paged_attention_v2(
         blocksparse_block_size, blocksparse_head_sliding_step)
 
 
+def w8a16_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    group_size: int,
+) -> None:
+    torch.ops._pascal_C.w8a16_gemm(out, x, weight, weight_scales, group_size)
+
+
 def reshape_and_cache(
     key: torch.Tensor,
     value: torch.Tensor,

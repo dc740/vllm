@@ -23,6 +23,11 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "int blocksparse_local_blocks, int blocksparse_vert_stride, "
       "int blocksparse_block_size, int blocksparse_head_sliding_step) -> ()");
   ops.impl("paged_attention_v2", torch::kCUDA, &paged_attention_v2);
+
+  ops.def(
+      "w8a16_gemm(Tensor! out, Tensor x, Tensor weight, "
+      "Tensor weight_scales, int group_size) -> ()");
+  ops.impl("w8a16_gemm", torch::kCUDA, &w8a16_gemm);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
