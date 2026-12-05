@@ -399,6 +399,7 @@ class CudaPagedAttentionImpl(AttentionImpl):
             and self.logits_soft_cap == 0
             and self.kv_cache_dtype in ("auto", "float16")
             and query.dtype in (torch.float16, torch.float32)
+            and value_cache.shape[3] in (8, 16, 32)
         )
         if can_use_cuda_decode:
             self._run_cuda_decode_attention(
