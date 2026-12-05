@@ -2726,6 +2726,16 @@ def w8a16_gemm(
     torch.ops._pascal_C.w8a16_gemm(out, x, weight, weight_scales, group_size)
 
 
+def w8a8_prefill_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> None:
+    torch.ops._pascal_C.w8a8_prefill_gemm(out, x, weight, weight_scales, bias)
+
+
 def reshape_and_cache(
     key: torch.Tensor,
     value: torch.Tensor,

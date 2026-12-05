@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""W8A16 weight-only quantization for Pascal (sm61) decode linears.
+"""W8A16/W8A8 quantization for Pascal (sm61) linear layers.
 
 Weights use symmetric int8 with fp32 per-group scales along K, either
-quantized on load or loaded directly from a pre-quantized checkpoint. The
-CUDA op (`torch.ops._pascal_C.w8a16_gemm`) is a warp-per-row streaming kernel
-compiled for batch sizes {1,2,4,8} only; see csrc/pascal/w8a16_linear.md for
-the kernel contract and the batch-fallback policy.
+quantized on load or loaded directly from a pre-quantized checkpoint. Small
+batches (decode) run the warp-per-row streaming W8A16 kernel
+(`torch.ops._pascal_C.w8a16_gemm`), compiled for batch sizes {1,2,4,8} only;
+see csrc/pascal/w8a16_linear.md for its contract. Larger batches (prefill)
+run the grouped W8A8 dp4a GEMM (`torch.ops._pascal_C.w8a8_prefill_gemm`)
+when group_size is 64: activations are dynamically quantized per token per
+64-channel group, matching the weight group granularity. The fp16 fallback
+covers every remaining case (non-64 groups or non-fp16 activations).
 """
 
 from typing import Any
@@ -307,6 +311,32 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         )
         return out
 
+    def _apply_w8a8_prefill(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        x2: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        # The dp4a kernel handles any K <= kpad (the quantizer zero-fills the
+        # padding channels), any M, and applies an fp16 bias in its epilogue.
+        # A non-fp16 bias (none of the supported models produce one) is added
+        # in Python instead.
+        xp = x2.contiguous()
+        out = torch.empty(
+            xp.shape[0],
+            layer.weight_int8.shape[0],
+            dtype=torch.half,
+            device=x.device,
+        )
+        epilogue_bias = bias if (bias is not None and bias.dtype == torch.half) else None
+        ops.w8a8_prefill_gemm(
+            out, xp, layer.weight_int8, layer.weight_scales, epilogue_bias
+        )
+        if bias is not None and epilogue_bias is None:
+            out = out + bias.to(out.dtype)
+        return out.reshape(*x.shape[:-1], -1)
+
     def _apply_prefill_fallback(
         self,
         layer: torch.nn.Module,
@@ -338,6 +368,8 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         x2 = x.reshape(-1, x.shape[-1])
         B = x2.shape[0]
         if B > _W8A16_BATCHES[-1]:
+            if self.group_size == 64 and x.dtype == torch.half:
+                return self._apply_w8a8_prefill(layer, x, x2, bias)
             return self._apply_prefill_fallback(layer, x, bias)
 
         B_pad = next(b for b in _W8A16_BATCHES if b >= B)

@@ -28,6 +28,11 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "w8a16_gemm(Tensor! out, Tensor x, Tensor weight, "
       "Tensor weight_scales, int group_size) -> ()");
   ops.impl("w8a16_gemm", torch::kCUDA, &w8a16_gemm);
+
+  ops.def(
+      "w8a8_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
+      "Tensor weight_scales, Tensor? bias) -> ()");
+  ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
