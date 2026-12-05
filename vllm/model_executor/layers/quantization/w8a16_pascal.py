@@ -163,7 +163,7 @@ class PascalW8A16LinearMethod(LinearMethodBase):
             # Keep a dequantized fp16 copy in the checkpoint parameter for
             # prefill-sized batches. Reloading overwrites it before this reruns.
             wg.copy_(q.mul_(sc.unsqueeze(2)))
-            w[row0:row1].copy_(wg[:, :K])
+            w[row0:row1].copy_(wg.view(rows, kpad)[:, :K])
 
         replace_parameter(layer, "weight_int8", weight_int8)
         replace_parameter(layer, "weight_scales", scales)
