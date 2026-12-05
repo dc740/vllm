@@ -660,6 +660,12 @@ class Qwen4ExpQSAImpl(
                 raise NotImplementedError(
                     "Pascal QSA does not support HiSparse physical indices"
                 )
+            # The Triton kernels index the gate flat; the Pascal op indexes it
+            # per head. Rows may be strided slices of the packed projection,
+            # but the head/dim extent is contiguous, so this stays a view.
+            gate = output_gate
+            if gate.dim() == 2:
+                gate = gate.view(gate.shape[0], query.shape[1], self.head_size)
             ops.pascal_qsa_sparse_attention(
                 output,
                 query,
@@ -668,7 +674,7 @@ class Qwen4ExpQSAImpl(
                 selected_indices,
                 block_table,
                 token_to_req,
-                output_gate,
+                gate,
                 chunks=64,
                 q_tile=2,
                 softmax_scale=self.scale,
