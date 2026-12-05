@@ -37,3 +37,16 @@ void w8a16_gemm(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
 void w8a8_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
                        torch::Tensor& weight, torch::Tensor& weight_scales,
                        const std::optional<torch::Tensor>& bias);
+
+// Gated DeltaNet decode recurrence for pre-sm70 CUDA. One launch covers the
+// whole decode batch: out [B, value_heads, 128] activation dtype, mixed_qkv
+// post-conv packed rows [B, 2*key_heads*128 + value_heads*128], a/b gate
+// inputs [B, value_heads] row-strided, A_log/dt_bias fp32 [value_heads],
+// state [slots, value_heads, 128, 128] fp32/fp16 updated in place,
+// ssm_state_indices int32 [B] device-side slot ids (<=0 marks padding).
+void pascal_gdn_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
+                       torch::Tensor& a, torch::Tensor& b,
+                       torch::Tensor& A_log, torch::Tensor& dt_bias,
+                       torch::Tensor& state,
+                       torch::Tensor& ssm_state_indices, int64_t key_heads,
+                       int64_t value_heads);

@@ -33,6 +33,12 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "w8a8_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
       "Tensor weight_scales, Tensor? bias) -> ()");
   ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);
+
+  ops.def(
+      "pascal_gdn_decode(Tensor! out, Tensor mixed_qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor! state, Tensor ssm_state_indices, "
+      "int key_heads, int value_heads) -> ()");
+  ops.impl("pascal_gdn_decode", torch::kCUDA, &pascal_gdn_decode);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
