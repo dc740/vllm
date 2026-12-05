@@ -87,7 +87,13 @@ class UVAOffloader(BaseOffloader):
         device = params.device
 
         if device == torch.device("cpu"):
-            return module
+            # Modules mixing host-resident parameters (e.g. a pinned CPU-offloaded
+            # embedding table registered before the GPU weights) must not bail out
+            # entirely: the per-parameter loop below skips CPU entries itself.
+            device = next(
+                (p.device for p in module.parameters() if p.device.type != "cpu"),
+                device,
+            )
 
         if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
             return module
