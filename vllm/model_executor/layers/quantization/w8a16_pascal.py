@@ -27,7 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import replace_parameter, retire_parameter
 
 # Kernel reads weights and activations as 16-byte vectors, so K is padded to
 # this stride on quantization.
@@ -105,9 +105,10 @@ class PascalW8A16LinearMethod(LinearMethodBase):
     """Linear method with int8 weights quantized on load.
 
     `weight` is created as an ordinary fp16 parameter so the checkpoint loads
-    normally; `process_weights_after_loading` replaces it with the int8
-    payload `weight_int8` [N, kpad] and fp32 `weight_scales` [N, kpad/G]
-    ([N, 1] for per-row scales).
+    normally; `process_weights_after_loading` creates the int8 payload
+    `weight_int8` [N, kpad] and fp32 `weight_scales` [N, kpad/G] ([N, 1] for
+    per-row scales), then overwrites `weight` with the dequantized fp16
+    matrix used by prefill-sized batches.
     """
 
     def __init__(self, group_size: int) -> None:
@@ -143,33 +144,30 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         group = self.group_size or kpad
         n_groups = kpad // group
 
-        w_pad = w.new_zeros(N, kpad, dtype=torch.float32)
-        w_pad[:, :K] = w.float()
-        wg = w_pad.view(N, n_groups, group)
+        weight_int8 = torch.empty(N, kpad, dtype=torch.int8, device=w.device)
+        scales = torch.empty(N, n_groups, dtype=torch.float32, device=w.device)
 
-        scales = wg.abs().amax(dim=2).clamp(min=1e-8) / 127.0
-        q = (wg / scales.unsqueeze(2)).round().clamp(-127, 127).to(torch.int8)
+        for row0 in range(0, N, 1024):
+            row1 = min(row0 + 1024, N)
+            rows = row1 - row0
+            w32 = w.new_zeros(rows, kpad, dtype=torch.float32)
+            w32[:, :K].copy_(w[row0:row1])
+            wg = w32.view(rows, n_groups, group)
 
-        replace_parameter(layer, "weight_int8", q.view(N, kpad))
+            lo, hi = wg.aminmax(dim=2)
+            sc = torch.maximum(lo.abs(), hi.abs()).clamp(min=1e-8) / 127.0
+            q = (wg / sc.unsqueeze(2)).round().clamp(-127, 127)
+            weight_int8[row0:row1].copy_(q.view(rows, kpad))
+            scales[row0:row1].copy_(sc)
+
+            # Keep a dequantized fp16 copy in the checkpoint parameter for
+            # prefill-sized batches. Reloading overwrites it before this reruns.
+            wg.copy_(q.mul_(sc.unsqueeze(2)))
+            w[row0:row1].copy_(wg[:, :K])
+
+        replace_parameter(layer, "weight_int8", weight_int8)
         replace_parameter(layer, "weight_scales", scales)
-        # The fp16 parameter stays registered for reload; nothing reads it in
-        # the fast path. The >8-token fallback dequantizes lazily into
-        # `layer._w8a16_fp16_weight`.
-        layer.weight.retired = True
-        layer._w8a16_fp16_weight = None
-
-    def _fp16_weight(self, layer: torch.nn.Module) -> torch.Tensor:
-        cached = getattr(layer, "_w8a16_fp16_weight", None)
-        if cached is None:
-            N, kpad = layer.weight_int8.shape
-            group = self.group_size or kpad
-            q = layer.weight_int8.float().view(N, -1, group)
-            w = (q * layer.weight_scales.unsqueeze(2)).reshape(N, kpad)
-            # Drop the kpad columns past K, which are zero anyway.
-            K = layer.weight.shape[1]
-            cached = w[:, :K].to(torch.half)
-            layer._w8a16_fp16_weight = cached
-        return cached
+        retire_parameter(layer, "weight")
 
     def apply(
         self,
@@ -180,11 +178,9 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         x2 = x.reshape(-1, x.shape[-1])
         B = x2.shape[0]
         if B > _W8A16_BATCHES[-1]:
-            # Honest fallback for prefill-sized batches: dequantize once and
-            # run the fp16 path.
-            return torch.nn.functional.linear(
-                x, self._fp16_weight(layer).to(x.dtype), bias
-            )
+            # Prefill-sized batches use the dequantized fp16 weight kept in
+            # the checkpoint parameter.
+            return torch.nn.functional.linear(x, layer.weight.to(x.dtype), bias)
 
         B_pad = next(b for b in _W8A16_BATCHES if b >= B)
         K = x2.shape[1]
@@ -195,8 +191,15 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         else:
             xp = x2
 
-        out = torch.empty(B_pad, layer.weight_int8.shape[0], dtype=torch.float32, device=x.device)
-        ops.w8a16_gemm(out, xp, layer.weight_int8, layer.weight_scales, self.group_size)
+        out = torch.empty(
+            B_pad,
+            layer.weight_int8.shape[0],
+            dtype=torch.float32,
+            device=x.device,
+        )
+        ops.w8a16_gemm(
+            out, xp, layer.weight_int8, layer.weight_scales, self.group_size
+        )
         out = out[:B]
         if bias is not None:
             out = out + bias.to(out.dtype)

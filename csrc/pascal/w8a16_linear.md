@@ -53,10 +53,11 @@ New quantization method `w8a16_pascal` in
   w8a16_pascal` selects it. `min_capability 60`, activation dtype fp16 only.
 - `PascalW8A16LinearMethod` — `create_weights` delegates to
   `UnquantizedLinearMethod`, so checkpoints load plain fp16 `weight`.
-  `process_weights_after_loading` quantizes in place: K is zero-padded to
-  `kpad`, symmetric per-group absmax quantization produces `weight_int8`
-  `[N, kpad]` and `weight_scales` `[N, kpad/G]`, and the fp16 parameter is
-  marked retired (still registered, so a reload re-runs this path).
+  `process_weights_after_loading` quantizes in row chunks: K is zero-padded
+  to `kpad`, symmetric per-group absmax quantization produces `weight_int8`
+  `[N, kpad]` and fp32 `weight_scales` `[N, kpad/G]`, and the fp16 parameter
+  is overwritten with the dequantized weight and marked retired (still
+  registered, so a reload re-runs this path).
 
 ### Which layers are quantized
 
@@ -82,11 +83,9 @@ correctness and is not implemented.
   weight traffic dominates so padded rows are nearly free.
 - B > 8 (prefill / chunked prefill): the kernel is not compiled for these
   and would need multiple weight-streaming passes, which loses its
-  bandwidth advantage. `apply` falls back to fp16: the int8 weight is
-  dequantized once into `layer._w8a16_fp16_weight` (lazily, on first large
-  batch) and `F.linear` runs normally. Note this materializes a full fp16
-  copy on first large batch — the memory saving of W8A16 is only kept on a
-  decode-only path.
+  bandwidth advantage. `apply` falls back to `F.linear` on the dequantized
+  fp16 weight already retained in `layer.weight`; no second fp16 copy is
+  materialized.
 
 ## Open work (priority order)
 
