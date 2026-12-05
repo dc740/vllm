@@ -407,6 +407,12 @@ def _prefill_logits(
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
     BLOCK_N = 64
+    if current_platform.is_cuda() and not current_platform.has_device_capability(70):
+        # Pascal caps shared memory at 48KiB; TILE_R=64/BLOCK_N=64 needs
+        # 160KiB with an fp16 4-head 128-dim query. Scoring compressed keys
+        # is a negligible share of model compute, so the small tiles are
+        # not worth a restructure.
+        TILE_R, BLOCK_N = 16, 32
     K_TILES = 16
     grid = (
         page_table.shape[0],
