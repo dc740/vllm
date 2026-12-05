@@ -131,7 +131,10 @@ class CudaPagedAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
-        return [MultipleOf(16)]
+        # Exact sizes let the core split oversized hybrid pages into native
+        # kernel blocks. MultipleOf(16) would accept a 576-token page whole
+        # and force decode onto the much slower generic Triton path.
+        return [8, 16, 32]
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
@@ -297,10 +300,7 @@ class CudaPagedAttentionImpl(AttentionImpl):
         decode_output = output[:num_decode_tokens]
 
         max_num_partitions = (max_seq_len + _PARTITION_SIZE - 1) // _PARTITION_SIZE
-        use_v1 = (
-            max_seq_len <= 8192
-            and (max_num_partitions == 1 or self.num_queries_per_kv > 1)
-        )
+        use_v1 = max_seq_len <= 8192 and max_num_partitions == 1
         if use_v1:
             ops.paged_attention_v1(
                 decode_output,
