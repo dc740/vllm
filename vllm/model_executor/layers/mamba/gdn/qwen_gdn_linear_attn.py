@@ -924,6 +924,29 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE and self.beta_scale == 1.0
         )
+        # Pascal-only decode recurrence kernel (_pascal_C.pascal_gdn_decode).
+        # Opt-out with VLLM_PASCAL_GDN_DECODE=0; requires pre-sm70 CUDA, the
+        # square-128 grouped head shape, fp32/fp16 state and fp16/bf16
+        # activations. Anything unsupported keeps the Triton packed decode.
+        self.use_pascal_gdn_decode = False
+        if (
+            envs.VLLM_PASCAL_GDN_DECODE
+            and self.enable_packed_recurrent_decode
+            and current_platform.is_cuda()
+            and not current_platform.is_rocm()
+        ):
+            capability = current_platform.get_device_capability()
+            if capability is not None and capability.major < 7:
+                if self.head_k_dim == 128 and self.head_v_dim == 128:
+                    if ops.pascal_gdn_decode_available():
+                        self.use_pascal_gdn_decode = True
+                    else:
+                        logger.info_once(
+                            "Pascal GDN decode kernel unavailable in this build; "
+                            "using the Triton packed decode."
+                        )
+        if self.use_pascal_gdn_decode:
+            logger.info_once("Using the Pascal CUDA kernel for GDN decode.")
         # Off by default; the Qwen3.5 NVIDIA variant passes a fused gated RMS
         # norm that reads z strided from the packed qkvz projection and
         # returns the out_proj input: `out`, or a pre-quantized activation.
@@ -2689,18 +2712,35 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv_non_spec, a, b, state_indices, out_buf, attn_metadata
             )
             return
-        fused_recurrent_gated_delta_rule_packed_decode(
-            mixed_qkv=mixed_qkv_non_spec,
-            a=a,
-            b=b,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            scale=self.head_k_dim**-0.5,
-            initial_state=ssm_state,
-            out=out_buf,
-            ssm_state_indices=state_indices,
-            use_qk_l2norm_in_kernel=True,
-        )
+        if self.use_pascal_gdn_decode and ssm_state.dtype in (
+            torch.float32,
+            torch.float16,
+        ):
+            ops.pascal_gdn_decode(
+                out_buf,
+                mixed_qkv_non_spec,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                state_indices,
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+            )
+        else:
+            fused_recurrent_gated_delta_rule_packed_decode(
+                mixed_qkv=mixed_qkv_non_spec,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                scale=self.head_k_dim**-0.5,
+                initial_state=ssm_state,
+                out=out_buf,
+                ssm_state_indices=state_indices,
+                use_qk_l2norm_in_kernel=True,
+            )
         return
 
     def _replayssm_decode(

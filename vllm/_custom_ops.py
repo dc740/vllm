@@ -2716,6 +2716,27 @@ def paged_attention_v2(
         blocksparse_block_size, blocksparse_head_sliding_step)
 
 
+def pascal_gdn_decode(
+    out: torch.Tensor,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    key_heads: int,
+    value_heads: int,
+) -> None:
+    torch.ops._pascal_C.pascal_gdn_decode(
+        out, mixed_qkv, a, b, A_log, dt_bias, state, ssm_state_indices,
+        key_heads, value_heads)
+
+
+def pascal_gdn_decode_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_gdn_decode")
+
+
 def reshape_and_cache(
     key: torch.Tensor,
     value: torch.Tensor,

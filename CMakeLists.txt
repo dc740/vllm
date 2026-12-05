@@ -1712,7 +1712,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     message(STATUS "Enabling Pascal paged-attention extension for archs: ${CUDA_PASCAL_ONLY_ARCHS}")
     set(VLLM_PASCAL_EXT_SRC
       "csrc/attention/paged_attention_v1.cu"
-      "csrc/attention/paged_attention_v2.cu")
+      "csrc/attention/paged_attention_v2.cu"
+      "csrc/pascal/gdn_decode.cu")
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_PASCAL_EXT_SRC}"
       CUDA_ARCHS "${CUDA_ARCHS}")

@@ -22,3 +22,16 @@ void paged_attention_v2(
     torch::Tensor& v_scale, const int64_t tp_rank,
     const int64_t blocksparse_local_blocks, const int64_t blocksparse_vert_stride,
     const int64_t blocksparse_block_size, const int64_t blocksparse_head_sliding_step);
+
+// Gated DeltaNet decode recurrence for pre-sm70 CUDA. One launch covers the
+// whole decode batch: out [B, value_heads, 128] activation dtype, mixed_qkv
+// post-conv packed rows [B, 2*key_heads*128 + value_heads*128], a/b gate
+// inputs [B, value_heads] row-strided, A_log/dt_bias fp32 [value_heads],
+// state [slots, value_heads, 128, 128] fp32/fp16 updated in place,
+// ssm_state_indices int32 [B] device-side slot ids (<=0 marks padding).
+void pascal_gdn_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
+                       torch::Tensor& a, torch::Tensor& b,
+                       torch::Tensor& A_log, torch::Tensor& dt_bias,
+                       torch::Tensor& state,
+                       torch::Tensor& ssm_state_indices, int64_t key_heads,
+                       int64_t value_heads);

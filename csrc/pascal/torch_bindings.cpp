@@ -23,6 +23,12 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "int blocksparse_local_blocks, int blocksparse_vert_stride, "
       "int blocksparse_block_size, int blocksparse_head_sliding_step) -> ()");
   ops.impl("paged_attention_v2", torch::kCUDA, &paged_attention_v2);
+
+  ops.def(
+      "pascal_gdn_decode(Tensor! out, Tensor mixed_qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor! state, Tensor ssm_state_indices, "
+      "int key_heads, int value_heads) -> ()");
+  ops.impl("pascal_gdn_decode", torch::kCUDA, &pascal_gdn_decode);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
