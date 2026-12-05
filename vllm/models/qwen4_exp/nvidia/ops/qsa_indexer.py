@@ -91,7 +91,6 @@ def _qsa_mqa_paged_uniform_kernel(
             + dims[None, :],
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
-            eviction_policy="evict_first",
         )
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
@@ -200,7 +199,6 @@ def _qsa_mqa_paged_prefill_kernel(
             + dims[None, :],
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
-            eviction_policy="evict_first",
         )
         # With an fp8 cache, SM90 lowers this dot to reduced-precision wgmma
         # accumulation; SM100 tcgen05 accumulates in fp32. The SM90 error
