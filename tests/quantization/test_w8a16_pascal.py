@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Pre-quantized W8A16 Pascal checkpoint loading."""
+
+import torch
+
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.quantization.w8a16_pascal import (
+    PascalW8A16Config,
+)
+
+
+def _config(group_size=16):
+    return PascalW8A16Config(
+        group_size=group_size,
+        checkpoint_format="int8",
+        format_version=1,
+    )
+
+
+def _shard(tensor: torch.Tensor, shard_id):
+    tensor.shard_id = shard_id
+    return tensor
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_qkv_shards_load_into_prequantized_parameters():
+    layer = QKVParallelLinear(
+        hidden_size=16,
+        head_size=4,
+        total_num_heads=2,
+        total_num_kv_heads=1,
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=_config(),
+        disable_tp=True,
+    )
+    assert not hasattr(layer, "weight")
+    assert layer.weight_int8.shape == (16, 512)
+    assert layer.weight_scales.shape == (16, 32)
+
+    q = torch.full((8, 512), 2, dtype=torch.int8)
+    k = torch.full((4, 512), 3, dtype=torch.int8)
+    v = torch.full((4, 512), 4, dtype=torch.int8)
+    qs = torch.full((8, 32), 0.5, dtype=torch.float32)
+    ks = torch.full((4, 32), 0.25, dtype=torch.float32)
+    vs = torch.full((4, 32), 0.125, dtype=torch.float32)
+    weights = [
+        ("weight_int8", _shard(q, "q")),
+        ("weight_int8", _shard(k, "k")),
+        ("weight_int8", _shard(v, "v")),
+        ("weight_scales", _shard(qs, "q")),
+        ("weight_scales", _shard(ks, "k")),
+        ("weight_scales", _shard(vs, "v")),
+    ]
+    assert set(layer.load_weights(weights)) == {"weight_int8", "weight_scales"}
+
+    torch.testing.assert_close(layer.weight_int8[:8], q, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_int8[8:12], k, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_int8[12:], v, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_scales[:8], qs, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_scales[8:12], ks, rtol=0, atol=0)
+    torch.testing.assert_close(layer.weight_scales[12:], vs, rtol=0, atol=0)
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_merged_and_row_shapes_load_without_fp16_weight():
+    merged = MergedColumnParallelLinear(
+        16,
+        [6, 10],
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=_config(),
+        disable_tp=True,
+    )
+    row = RowParallelLinear(
+        16,
+        4,
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=_config(),
+        disable_tp=True,
+    )
+    assert not hasattr(merged, "weight")
+    assert not hasattr(row, "weight")
+    assert merged.weight_int8.shape == (16, 512)
+    assert row.weight_int8.shape == (4, 512)
+
+    gate = torch.full((6, 512), 5, dtype=torch.int8)
+    up = torch.full((10, 512), 6, dtype=torch.int8)
+    list(
+        merged.load_weights(
+            [
+                ("weight_int8", _shard(gate, 0)),
+                ("weight_int8", _shard(up, 1)),
+            ]
+        )
+    )
+    torch.testing.assert_close(merged.weight_int8[:6], gate, rtol=0, atol=0)
+    torch.testing.assert_close(merged.weight_int8[6:], up, rtol=0, atol=0)
+
+    row_q = torch.full((4, 512), 7, dtype=torch.int8)
+    row.weight_int8.weight_loader(row.weight_int8, row_q)
+    torch.testing.assert_close(row.weight_int8, row_q, rtol=0, atol=0)
+
+    try:
+        row.weight_int8.weight_loader(row.weight_int8, row_q.float())
+    except ValueError as exc:
+        assert "torch.int8" in str(exc)
+    else:
+        raise AssertionError("fp32 weight_int8 payload was accepted")
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_lazy_prefill_fallback_matches_dequantized_reference():
+    layer = RowParallelLinear(
+        20,
+        4,
+        bias=True,
+        params_dtype=torch.float16,
+        quant_config=_config(),
+        disable_tp=True,
+    )
+    gen = torch.Generator().manual_seed(0)
+    q = torch.randint(-127, 128, (4, 512), generator=gen, dtype=torch.int8)
+    q[:, 20:] = 0
+    scales = torch.rand((4, 32), generator=gen) + 0.01
+    layer.weight_int8.data.copy_(q)
+    layer.weight_scales.data.copy_(scales)
+    layer.bias.data.copy_(torch.randn(4, generator=gen).half())
+
+    x = torch.randn(9, 20, generator=gen).half()
+    actual = layer.quant_method.apply(layer, x, layer.bias)
+
+    wg = q.float().view(4, 32, 16) * scales.unsqueeze(2)
+    weight = wg.view(4, 512)[:, :20].half()
+    expected = torch.nn.functional.linear(x, weight, layer.bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_int8_checkpoint_metadata_is_validated():
+    config = PascalW8A16Config.from_config(
+        {
+            "quant_method": "w8a16_pascal",
+            "checkpoint_format": "int8",
+            "format_version": 1,
+            "group_size": 64,
+            "kpad_align": 512,
+            "weight_dtype": "int8",
+            "scale_dtype": "float32",
+            "activation_dtype": "float16",
+            "symmetric": True,
+            "layout": "row_major_n_kpad",
+        }
+    )
+    assert config.prequantized
+    assert config.group_size == 64
+
+    try:
+        PascalW8A16Config.from_config(
+            {"checkpoint_format": "int8", "format_version": 2}
+        )
+    except ValueError as exc:
+        assert "format_version 1" in str(exc)
+    else:
+        raise AssertionError("unsupported format_version was accepted")
+
+    try:
+        PascalW8A16Config.from_config(
+            {"checkpoint_format": "int8", "format_version": 1}
+        )
+    except ValueError as exc:
+        assert "kpad_align" in str(exc)
+    else:
+        raise AssertionError("incomplete int8 metadata was accepted")

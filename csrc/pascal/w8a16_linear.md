@@ -2,11 +2,11 @@
 
 Status: validated on P40 (sm61) with Qwen3-4B-Instruct-2507 in fp16 eager
 mode. Kernel output matches the fp32 dequant reference to ~2e-7 relative;
-quantized conversion is exact for every converted layer; batch-1 decode
-measures ~48 tok/s versus ~30 tok/s for the unquantized fp16 path (~1.6x).
-The fp16 dequantized weight is deliberately retained for the prefill
-fallback, so this integration trades memory for decode bandwidth: it does
-not reduce weight memory.
+batch-1 decode measures ~48 tok/s versus ~30 tok/s for the unquantized fp16
+path (~1.6x). Both on-load quantization and pre-quantized int8 checkpoints
+are implemented. Pre-quantized loading removes the retained fp16 linear
+weights: torch memory after weight loading drops from 12.69 GiB to 5.33 GiB
+in the validated fp16 eager configuration, while decode remains ~48 tok/s.
 
 ## Kernel
 
@@ -51,17 +51,18 @@ New quantization method `w8a16_pascal` in
 `vllm/model_executor/layers/quantization/w8a16_pascal.py`:
 
 - `PascalW8A16Config` — `group_size` (default 16, the low-risk quality
-  default) and
-  `modules_to_not_convert` (exact-name skip list). Registered in
-  `QuantizationMethods` / `method_to_config`, so `--quantization
-  w8a16_pascal` selects it. `min_capability 60`, activation dtype fp16 only.
-- `PascalW8A16LinearMethod` — `create_weights` delegates to
-  `UnquantizedLinearMethod`, so checkpoints load plain fp16 `weight`.
-  `process_weights_after_loading` quantizes in row chunks: K is zero-padded
-  to `kpad`, symmetric per-group absmax quantization produces `weight_int8`
-  `[N, kpad]` and fp32 `weight_scales` `[N, kpad/G]`, and the fp16 parameter
-  is overwritten with the dequantized weight and marked retired (still
-  registered, so a reload re-runs this path).
+  default), `modules_to_not_convert` (exact-name skip list), and optional
+  int8 checkpoint metadata. Registered in `QuantizationMethods` /
+  `method_to_config`. `--quantization w8a16_pascal` selects on-load
+  quantization for a normal checkpoint; a checkpoint whose
+  `quantization_config.quant_method` is `w8a16_pascal` is auto-detected.
+  `min_capability 60`, activation dtype fp16 only.
+- `PascalW8A16LinearMethod` — on-load mode creates plain fp16 `weight`,
+  quantizes it in `process_weights_after_loading`, overwrites `weight` with
+  the dequantized matrix, and marks it retired for prefill fallback and
+  reload. Pre-quantized mode creates only shard-aware `weight_int8` and
+  `weight_scales` parameters, validates their dtypes and shapes, and never
+  registers an fp16 linear-weight parameter.
 
 ### Which layers are quantized
 
@@ -74,12 +75,27 @@ excluded via `modules_to_not_convert`.
 
 ### Weight conversion flow
 
-On-load (implemented): fp16 checkpoint -> quantize during
-`process_weights_after_loading`. Cost is one absmax+scale pass per matrix at
-load time; no calibration data and no checkpoint format change. An offline
-converter writing int8+scales checkpoints is a possible follow-up (halves
-disk and load time, removes the load-time pass) but is unnecessary for
-correctness and is not implemented.
+On-load: fp16 checkpoint -> quantize during `process_weights_after_loading`.
+Cost is one absmax+scale pass per matrix at load time; no calibration data
+and no checkpoint format change.
+
+Pre-quantized: the `pascal_attn` `convert/convert_w8a16.py` tool writes the
+original, unfused HF layout. Each selected `*.weight` matrix is replaced by
+row-major contiguous `*.weight_int8` `[N, kpad]` int8 and `*.weight_scales`
+`[N, kpad/group]` fp32. `config.json` declares format version 1,
+`checkpoint_format: int8`, `quant_method: w8a16_pascal`, `kpad_align: 512`,
+the two payload dtypes, fp16 activations, symmetric quantization, and
+`layout: row_major_n_kpad`; vLLM rejects missing or inconsistent fixed
+metadata. Other tensors are copied in fp16, so embeddings and `lm_head` keep
+the validated fp16 behavior.
+
+The converter quantizes original q/k/v and gate/up rows rather than vLLM's
+fused matrices. Scales are row-local, so concatenating rows during fused QKV
+or gate/up loading commutes with quantization. The existing shard-aware QKV,
+merged-column, and row-parallel weight loaders therefore fuse int8 payloads
+and scales directly, without a dequantize/requantize round trip. At group 16
+the payload is 1 byte/weight plus 0.25 byte/weight of fp32 scales (1.25x the
+int8 payload, or 62.5% of fp16 linear-weight storage before padding).
 
 ### Batch-fallback policy
 
@@ -87,9 +103,13 @@ correctness and is not implemented.
   weight traffic dominates so padded rows are nearly free.
 - B > 8 (prefill / chunked prefill): the kernel is not compiled for these
   and would need multiple weight-streaming passes, which loses its
-  bandwidth advantage. `apply` falls back to `F.linear` on the dequantized
-  fp16 weight already retained in `layer.weight`; no second fp16 copy is
-  materialized.
+  bandwidth advantage. On-load mode falls back to `F.linear` on the
+  dequantized fp16 weight retained in `layer.weight`. Pre-quantized mode
+  lazily dequantizes the int8 payload for that batch, crops/pads K as
+  needed, and does not cache the fp16 matrix. The caching allocator can
+  reuse the temporary across layers; the measured one-token generation cost
+  for a roughly 500-token prompt rose from ~0.51 s to ~0.71 s in the
+  validated configuration.
 
 ## Validation results (P40, CUDA 12.9, torch 2.15, eager)
 
@@ -105,23 +125,33 @@ correctness and is not implemented.
 - Real model (Qwen3-4B-Instruct-2507, fp16, eager, CUDA_PAGED_ATTN):
   144 `LinearBase` layers converted, activations reaching `apply` are fp16,
   generation is coherent, and a bf16 load is rejected at config validation.
+- Pre-quantized real model: auto-detection selects `w8a16_pascal`, 144
+  fused `LinearBase` payloads load with no `weight` parameter, and every
+  one of the 144 int8/scale pairs is SHA256-identical to the on-load
+  quantized model. Greedy generations and both prompt and output top-5
+  logprobs are exactly identical on the validation prompts (max difference
+  0.0). Decode measures 48.14 tok/s versus 47.98 tok/s on-load in the same
+  harness (run-to-run noise). Model weight loading takes 5.12 GiB rather
+  than 12.39 GiB and about 1.4 s rather than 4.5 s after page-cache warmup.
 - CUDA graphs: not applicable to the current Pascal deployment, which runs
   eager (measured launch overhead is under 1% of decode time on P40). The
-  one capture hazard in the original design, lazy fp16 fallback
-  materialization inside capture, was removed: the fallback now reads the
-  retained fp16 parameter directly. Graph capture remains untested if
-  manually enabled.
+  pre-quantized fallback allocates a temporary fp16 matrix during prefill,
+  so graph capture of that path is not valid without a separate design.
+  Graph capture remains untested if manually enabled.
 
 ## Remaining gaps
 
-- Weight memory is not reduced: the fp16 dequantized weight is retained
-  for the B > 8 fallback in addition to int8 + scales. The benefit is
-  decode bandwidth only.
-- Prefill uses the fp16 fallback, so prefill speed is unchanged.
+- On-load quantization still retains the fp16 dequantized weight for the
+  B > 8 fallback in addition to int8 + scales. Use a pre-quantized
+  checkpoint when memory matters.
+- Pre-quantized prefill lazily dequantizes weights, so prefill is slower
+  than the retained-fp16 fallback even though decode is unchanged.
 - MoE linears are untouched (`LinearBase` only); no fused-moe method
   exists.
 - bf16 is rejected; a bf16->fp16 cast path is not implemented.
 - Non-default `group_size`/`modules_to_not_convert` are only reachable
   through checkpoint quantization metadata or `--hf-overrides`; there is
-  no dedicated CLI plumbing, and no offline int8 checkpoint converter.
-- TP > 1 is untested.
+  no dedicated CLI plumbing.
+- TP > 1 is untested. Pre-quantized row-parallel loading also requires each
+  TP input shard to remain 512-aligned; unlike on-load quantization, global
+  end padding cannot introduce alignment zeros in the middle of a row.
