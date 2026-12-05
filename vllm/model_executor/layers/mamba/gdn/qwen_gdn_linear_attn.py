@@ -2712,9 +2712,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv_non_spec, a, b, state_indices, out_buf, attn_metadata
             )
             return
-        if self.use_pascal_gdn_decode and ssm_state.dtype in (
-            torch.float32,
-            torch.float16,
+        if (
+            self.use_pascal_gdn_decode
+            and ssm_state.dtype in (torch.float32, torch.float16)
+            and self.A_log.dtype == torch.float32
+            and self.dt_bias.dtype == torch.float32
+            and mixed_qkv_non_spec.dtype in (torch.float16, torch.bfloat16)
         ):
             ops.pascal_gdn_decode(
                 out_buf,
