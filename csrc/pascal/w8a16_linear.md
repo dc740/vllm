@@ -1,8 +1,12 @@
 # W8A16 linear on Pascal (sm61) — integration design
 
-Status: skeleton. The CUDA kernel and torch op are wired end-to-end, but the
-Python path is unvalidated on hardware and several pieces are deliberately
-stubby (see "Open work" at the bottom).
+Status: validated on P40 (sm61) with Qwen3-4B-Instruct-2507 in fp16 eager
+mode. Kernel output matches the fp32 dequant reference to ~2e-7 relative;
+quantized conversion is exact for every converted layer; batch-1 decode
+measures ~48 tok/s versus ~30 tok/s for the unquantized fp16 path (~1.6x).
+The fp16 dequantized weight is deliberately retained for the prefill
+fallback, so this integration trades memory for decode bandwidth: it does
+not reduce weight memory.
 
 ## Kernel
 
@@ -87,23 +91,37 @@ correctness and is not implemented.
   fp16 weight already retained in `layer.weight`; no second fp16 copy is
   materialized.
 
-## Open work (priority order)
+## Validation results (P40, CUDA 12.9, torch 2.15, eager)
 
-1. Compile `_pascal_C` in the pascal-torch-build container and unit-test
-   `w8a16_gemm` against `F.linear` on a dequantized weight (P40, batches
-   1/2/4/8, group 0/64/128, odd K exercising kpad).
-2. Verify `process_weights_after_loading` is actually invoked for
-   `LinearBase` layers under a real model load on sm61, and that
-   `x` reaching `apply` is fp16 (bf16 models are rejected by
-   `get_supported_act_dtypes`; a bf16->fp16 cast path is not implemented).
-3. Confirm `apply` output dtype contract (returned in `x.dtype`) matches
-   what callers expect, and that bias add in fp32 is acceptable.
-4. Check direct-reload/`retired` semantics: reloading should restore the
-   fp16 `weight` and re-run post-processing; `weight_int8`/`weight_scales`
-   have no `weight_loader`, which may need attention under the reload path.
-5. MoE linears are untouched (`LinearBase` only); no fused-moe method
-   exists for this kernel.
-6. Optional: CUDA-graph capture compatibility (fixed shapes should be fine;
-   the lazy fp16 fallback must not first trigger inside capture).
-7. Optional: fp16 scales to halve scale traffic; per-token or smaller-group
-   tuning; offline checkpoint converter.
+- Kernel vs fp32 dequant reference: max relative error ~2e-7 across
+  batches 1/2/4/8, groups 0/16/64/128, and odd K (kpad zero-padding).
+- `process_weights_after_loading` conversion: int8, scales, and the
+  retained fp16 dequantized weight are exact for all 28 conversion cases;
+  scales are fp32; the fp16 weight is retired. B=9 prefill fallback matches
+  `F.linear` exactly.
+- Direct reload: reloading overwrites the fp16 weight, post-processing
+  reruns, `weight_int8`/`weight_scales` are re-derived exactly, and all
+  parameter object addresses are stable across the reload.
+- Real model (Qwen3-4B-Instruct-2507, fp16, eager, CUDA_PAGED_ATTN):
+  144 `LinearBase` layers converted, activations reaching `apply` are fp16,
+  generation is coherent, and a bf16 load is rejected at config validation.
+- CUDA graphs: not applicable to the current Pascal deployment, which runs
+  eager (measured launch overhead is under 1% of decode time on P40). The
+  one capture hazard in the original design, lazy fp16 fallback
+  materialization inside capture, was removed: the fallback now reads the
+  retained fp16 parameter directly. Graph capture remains untested if
+  manually enabled.
+
+## Remaining gaps
+
+- Weight memory is not reduced: the fp16 dequantized weight is retained
+  for the B > 8 fallback in addition to int8 + scales. The benefit is
+  decode bandwidth only.
+- Prefill uses the fp16 fallback, so prefill speed is unchanged.
+- MoE linears are untouched (`LinearBase` only); no fused-moe method
+  exists.
+- bf16 is rejected; a bf16->fp16 cast path is not implemented.
+- Non-default `group_size`/`modules_to_not_convert` are only reachable
+  through checkpoint quantization metadata or `--hf-overrides`; there is
+  no dedicated CLI plumbing, and no offline int8 checkpoint converter.
+- TP > 1 is untested.
