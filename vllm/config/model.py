@@ -820,6 +820,8 @@ class ModelConfig:
                 "KimiK31ForConditionalGeneration",
             ):
                 self.tokenizer_mode = "kimi_k3"
+            elif arch == "Qwen4MoeForConditionalGeneration":
+                self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
             elif arch == "DeepseekV32ForCausalLM":
