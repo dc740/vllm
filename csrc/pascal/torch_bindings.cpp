@@ -57,6 +57,14 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "Tensor A_log, Tensor dt_bias, Tensor! state, Tensor ssm_state_indices, "
       "int key_heads, int value_heads) -> ()");
   ops.impl("pascal_gdn_decode", torch::kCUDA, &pascal_gdn_decode);
+
+  ops.def(
+      "pascal_qsa_sparse_attention(Tensor! out, Tensor query, Tensor key_cache, "
+      "Tensor value_cache, Tensor indices, Tensor block_table, "
+      "Tensor token_to_req, Tensor output_gate, int chunks, int q_tile, "
+      "float softmax_scale) -> ()");
+  ops.impl("pascal_qsa_sparse_attention", torch::kCUDA,
+           &pascal_qsa_sparse_attention);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

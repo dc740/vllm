@@ -1719,7 +1719,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "csrc/pascal/w8a8_prefill_gemm.cu"
       "csrc/pascal/w8a8_moe_prefill_gemm.cu"
       "csrc/pascal/fp16_gemv.cu"
-      "csrc/pascal/gdn_decode.cu")
+      "csrc/pascal/gdn_decode.cu"
+      "csrc/pascal/qsa_sparse_attention.cu")
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_PASCAL_EXT_SRC}"
       CUDA_ARCHS "${CUDA_ARCHS}")

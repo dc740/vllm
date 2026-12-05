@@ -83,3 +83,12 @@ void pascal_gdn_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
                        torch::Tensor& state,
                        torch::Tensor& ssm_state_indices, int64_t key_heads,
                        int64_t value_heads);
+
+// Batched fp16 QSA sparse attention over paged K/V. indices is packed as
+// [rows, selection_width + 1], with the final column the valid-entry count.
+void pascal_qsa_sparse_attention(
+    torch::Tensor& out, torch::Tensor& query, torch::Tensor& key_cache,
+    torch::Tensor& value_cache, torch::Tensor& indices,
+    torch::Tensor& block_table, torch::Tensor& token_to_req,
+    torch::Tensor& output_gate, int64_t chunks, int64_t q_tile,
+    double softmax_scale);

@@ -2819,6 +2819,30 @@ def pascal_gdn_decode_available() -> bool:
     return hasattr(torch.ops._pascal_C, "pascal_gdn_decode")
 
 
+def pascal_qsa_sparse_attention(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    output_gate: torch.Tensor,
+    chunks: int = 64,
+    q_tile: int = 2,
+    softmax_scale: float | None = None,
+) -> None:
+    if softmax_scale is None:
+        softmax_scale = query.shape[-1] ** -0.5
+    torch.ops._pascal_C.pascal_qsa_sparse_attention(
+        out, query, key_cache, value_cache, indices, block_table, token_to_req,
+        output_gate, chunks, q_tile, softmax_scale)
+
+
+def pascal_qsa_sparse_attention_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_qsa_sparse_attention")
+
+
 def reshape_and_cache(
     key: torch.Tensor,
     value: torch.Tensor,
