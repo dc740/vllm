@@ -42,7 +42,7 @@ class PascalW8A16Config(QuantizationConfig):
 
     def __init__(
         self,
-        group_size: int = 64,
+        group_size: int = 16,
         modules_to_not_convert: list[str] | None = None,
     ) -> None:
         super().__init__()
@@ -74,7 +74,7 @@ class PascalW8A16Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "PascalW8A16Config":
         return cls(
-            group_size=cls.get_from_keys_or(config, ["group_size"], 64),
+            group_size=cls.get_from_keys_or(config, ["group_size"], 16),
             modules_to_not_convert=cls.get_from_keys_or(
                 config, ["modules_to_not_convert"], None
             ),
@@ -143,7 +143,7 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         group = self.group_size or kpad
         n_groups = kpad // group
 
-        w_pad = w.new_zeros(N, kpad)
+        w_pad = w.new_zeros(N, kpad, dtype=torch.float32)
         w_pad[:, :K] = w.float()
         wg = w_pad.view(N, n_groups, group)
 

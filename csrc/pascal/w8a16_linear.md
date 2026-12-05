@@ -46,7 +46,8 @@ Compiled batch sizes are B in {1, 2, 4, 8} only, and group sizes
 New quantization method `w8a16_pascal` in
 `vllm/model_executor/layers/quantization/w8a16_pascal.py`:
 
-- `PascalW8A16Config` — `group_size` (default 64) and
+- `PascalW8A16Config` — `group_size` (default 16, the low-risk quality
+  default) and
   `modules_to_not_convert` (exact-name skip list). Registered in
   `QuantizationMethods` / `method_to_config`, so `--quantization
   w8a16_pascal` selects it. `min_capability 60`, activation dtype fp16 only.
