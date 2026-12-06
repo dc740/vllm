@@ -710,10 +710,11 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         else:
             xp = x2
 
+        out_dtype = torch.float32 if bias is not None else x.dtype
         out = torch.empty(
             B_pad,
             layer.weight_int8.shape[0],
-            dtype=torch.float32,
+            dtype=out_dtype,
             device=x.device,
         )
         ops.w8a16_gemm(
@@ -721,5 +722,7 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         )
         out = out[:B]
         if bias is not None:
-            out = out + bias.to(out.dtype)
-        return out.to(x.dtype).reshape(*x.shape[:-1], -1)
+            return (out + bias.to(out.dtype)).to(x.dtype).reshape(
+                *x.shape[:-1], -1
+            )
+        return out.reshape(*x.shape[:-1], -1)

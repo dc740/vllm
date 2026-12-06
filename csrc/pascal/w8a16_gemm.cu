@@ -45,8 +45,8 @@ struct ActVec16 {
 template <int BATCH, int GROUP>
 __global__ void w8a16_gemm_kernel(
     const int8_t* __restrict__ W, const __half* __restrict__ X,
-    const float* __restrict__ wscales, float* __restrict__ Y, int N, int kpad,
-    int wscale_stride) {
+    const float* __restrict__ wscales, void* __restrict__ Y, int N, int kpad,
+    int wscale_stride, bool out_half) {
   static_assert(GROUP == 0 || (GROUP % 16 == 0 && GROUP <= 512), "bad GROUP");
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -101,46 +101,53 @@ __global__ void w8a16_gemm_kernel(
     if constexpr (GROUP == 0) ws = __ldg(wscales + row);
 #pragma unroll
     for (int b = 0; b < BATCH; ++b) {
-      Y[(size_t)b * (size_t)N + row] = facc[b] * ws;
+      const float value = facc[b] * ws;
+      if (out_half) {
+        reinterpret_cast<__half*>(Y)[(size_t)b * (size_t)N + row] =
+            __float2half(value);
+      } else {
+        reinterpret_cast<float*>(Y)[(size_t)b * (size_t)N + row] = value;
+      }
     }
   }
 }
 
 template <int BATCH>
 static void launch_w8a16_batch(const int8_t* W, const __half* X,
-                               const float* ws, float* Y, int N, int kpad,
-                               int group, int wstride, cudaStream_t stream) {
+                               const float* ws, void* Y, int N, int kpad,
+                               int group, int wstride, bool out_half,
+                               cudaStream_t stream) {
   constexpr int THREADS = 256;
   constexpr int WPB = THREADS / 32;
   const int blocks = (N + WPB - 1) / WPB;
   switch (group) {
     case 0:
       w8a16_gemm_kernel<BATCH, 0>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 16:
       w8a16_gemm_kernel<BATCH, 16>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 32:
       w8a16_gemm_kernel<BATCH, 32>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 64:
       w8a16_gemm_kernel<BATCH, 64>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 128:
       w8a16_gemm_kernel<BATCH, 128>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 256:
       w8a16_gemm_kernel<BATCH, 256>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     case 512:
       w8a16_gemm_kernel<BATCH, 512>
-          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride);
+          <<<blocks, THREADS, 0, stream>>>(W, X, ws, Y, N, kpad, wstride, out_half);
       break;
     default:
       TORCH_CHECK(false, "w8a16_gemm: unsupported group ", group);
@@ -157,8 +164,9 @@ void w8a16_gemm(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
               "w8a16_gemm: weight must be int8");
   TORCH_CHECK(weight_scales.scalar_type() == at::kFloat,
               "w8a16_gemm: weight_scales must be fp32");
-  TORCH_CHECK(out.scalar_type() == at::kFloat,
-              "w8a16_gemm: out must be fp32");
+  TORCH_CHECK(out.scalar_type() == at::kFloat ||
+                  out.scalar_type() == at::kHalf,
+              "w8a16_gemm: out must be fp32 or fp16");
   TORCH_CHECK(x.dim() == 2 && weight.dim() == 2 && out.dim() == 2,
               "w8a16_gemm: x, weight and out must be 2-D");
   TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() &&
@@ -193,24 +201,25 @@ void w8a16_gemm(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
   const int8_t* W = weight.data_ptr<int8_t>();
   const __half* X = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
   const float* ws = weight_scales.data_ptr<float>();
-  float* Y = out.data_ptr<float>();
+  void* Y = out.data_ptr();
+  const bool out_half = out.scalar_type() == at::kHalf;
 
   switch (B) {
     case 1:
       launch_w8a16_batch<1>(W, X, ws, Y, N, kpad, group_size, wscale_stride,
-                            stream);
+                            out_half, stream);
       break;
     case 2:
       launch_w8a16_batch<2>(W, X, ws, Y, N, kpad, group_size, wscale_stride,
-                            stream);
+                            out_half, stream);
       break;
     case 4:
       launch_w8a16_batch<4>(W, X, ws, Y, N, kpad, group_size, wscale_stride,
-                            stream);
+                            out_half, stream);
       break;
     case 8:
       launch_w8a16_batch<8>(W, X, ws, Y, N, kpad, group_size, wscale_stride,
-                            stream);
+                            out_half, stream);
       break;
   }
 }
