@@ -615,6 +615,11 @@ class PascalW8A16LinearMethod(LinearMethodBase):
         replace_parameter(layer, "weight_int8", weight_int8)
         replace_parameter(layer, "weight_scales", scales)
         retire_parameter(layer, "weight")
+        if self.group_size == 64 and w.device.type != "cpu":
+            # Every runtime path reads the int8 tensors for group64 (decode
+            # GEMV or the dp4a prefill kernel), and the fp16 copy is only an
+            # exact dequantization of them, so its memory is dead weight.
+            del layer._parameters["weight"]
 
     def _dequantize_weight(
         self, layer: torch.nn.Module, dtype: torch.dtype
