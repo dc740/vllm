@@ -162,6 +162,20 @@ def test_experts_only_leaves_linear_weights_unquantized():
     assert not hasattr(layer, "weight_int8")
 
 
+def test_moe_int8_grouped_quantization_roundtrip():
+    method = object.__new__(PascalW8A16MoEMethod)
+    method.group_size = 4
+    weight = torch.randn(2, 5, 8, dtype=torch.float16)
+
+    qweight, scales = method._quantize_weight(weight, use_uva=False)
+
+    assert qweight.dtype == torch.uint8
+    assert scales.dtype == torch.float32
+    dequantized = (qweight.float() - 128.0) * scales.repeat_interleave(4, dim=2)
+    max_error = float(scales.max() / 2) * 1.01
+    torch.testing.assert_close(dequantized, weight.float(), rtol=0, atol=max_error)
+
+
 def test_int8_checkpoint_metadata_is_validated():
     config = PascalW8A16Config.from_config(
         {
