@@ -5,6 +5,12 @@
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -163,8 +169,20 @@ def test_experts_only_leaves_linear_weights_unquantized():
 
 
 def test_moe_int8_grouped_quantization_roundtrip():
-    method = object.__new__(PascalW8A16MoEMethod)
-    method.group_size = 4
+    moe_config = FusedMoEConfig(
+        num_experts=2,
+        experts_per_token=1,
+        hidden_dim=8,
+        intermediate_size=5,
+        num_local_experts=2,
+        num_logical_experts=2,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.float16,
+        device="cpu",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    method = PascalW8A16MoEMethod(moe_config, 4)
     weight = torch.randn(2, 5, 8, dtype=torch.float16)
 
     qweight, scales = method._quantize_weight(weight, use_uva=False)
