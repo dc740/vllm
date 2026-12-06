@@ -369,7 +369,7 @@ def test_moe_w8a8_prefill_gemm_matches_quantized_reference():
                 flat_experts = topk_ids.view(-1)
                 # int_acc[r, kgroup, n] = sum_k q_x[r,k] * q_w[e,n,k]
                 int_acc = torch.einsum(
-                    "rkg,rngk->rgn",
+                    "rgk,rngk->rgn",
                     xq.view(numel // topk, 1, K)
                     .expand(numel // topk, topk, K)
                     .reshape(numel, K // group, group)
