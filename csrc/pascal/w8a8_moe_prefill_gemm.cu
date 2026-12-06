@@ -90,8 +90,10 @@ __global__ void w8a8_moe_gemm_g64_kernel(
     constexpr int W_VECS = BN * VECS_PER_ROW;
     static_assert(ROW_INTS % 4 == 0, "vector-aligned shared rows");
 
-    __shared__ int4 As[2][A_VECS];
-    __shared__ int4 Ws[2][W_VECS];
+    // Shared tiles are padded per row (ROW_VECS) for alignment, so their
+    // capacity is rows*ROW_VECS, not the load-loop count A_VECS/W_VECS.
+    __shared__ int4 As[2][BM * ROW_VECS];
+    __shared__ int4 Ws[2][BN * ROW_VECS];
     __shared__ int s_route[BM];
     __shared__ int s_xrow[BM];
 
