@@ -52,6 +52,20 @@ void w8a8_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
                        torch::Tensor& weight, torch::Tensor& weight_scales,
                        const std::optional<torch::Tensor>& bias);
 
+// Routed W8A8 grouped dp4a MoE prefill GEMM for canonical uint8(q+128)
+// experts with group-64 scales. Consumes moe_align_block_size metadata at
+// block size 16; dynamically quantizes x per row per 64-channel group.
+// out rows are flat route ids (token*topk + k); input_row_div maps a route
+// id to an x row. topk_weights is an optional flat per-route multiplier.
+void w8a8_moe_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
+                           torch::Tensor& weight,
+                           torch::Tensor& weight_scales,
+                           torch::Tensor& sorted_token_ids,
+                           torch::Tensor& expert_ids,
+                           torch::Tensor& num_tokens_post_padded,
+                           const std::optional<torch::Tensor>& topk_weights,
+                           int64_t input_row_div);
+
 // FP16 decode GEMV for pre-sm80 CUDA: fp16 weight [N,K], fp16 x [B,K] with
 // B in [1,8], fp16 out [B,N]. Warp-per-row streaming kernel with fp32
 // accumulation; K must be a multiple of 8.

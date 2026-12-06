@@ -2774,6 +2774,30 @@ def w8a8_prefill_gemm(
     torch.ops._pascal_C.w8a8_prefill_gemm(out, x, weight, weight_scales, bias)
 
 
+def w8a8_moe_prefill_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+) -> None:
+    torch.ops._pascal_C.w8a8_moe_prefill_gemm(
+        out,
+        x,
+        weight,
+        weight_scales,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        input_row_div,
+    )
+
+
 def pascal_gdn_decode(
     out: torch.Tensor,
     mixed_qkv: torch.Tensor,

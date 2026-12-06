@@ -265,6 +265,136 @@ def test_moe_gemv_decode_kernel_matches_fp32_reference():
             )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_moe_w8a8_prefill_gemm_matches_quantized_reference():
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    torch.cuda.manual_seed(0)
+    device = torch.device("cuda")
+    group = 64
+    gen = torch.Generator(device="cpu").manual_seed(5)
+
+    def quantize_rowwise(x32):
+        groups = x32.view(x32.shape[0], x32.shape[1] // group, group)
+        amax = groups.abs().amax(dim=2)
+        scale = amax * (1.0 / 127.0)
+        q = torch.where(
+            scale.unsqueeze(2) > 0,
+            (groups / scale.clamp(min=1e-30).unsqueeze(2))
+            .round()
+            .clamp(-127, 127),
+            torch.zeros_like(groups),
+        )
+        return q.view_as(x32), scale
+
+    # M > 8 selects the prefill path; num tokens below num_experts covers the
+    # small-batch align kernel, and uneven/all-one-expert routing covers
+    # ragged and fully packed blocks.
+    for E, N, K, topk in ((5, 34 * 4, 128, 2), (16, 128, 256, 3)):
+        q = torch.randint(0, 256, (E, N, K), generator=gen, dtype=torch.uint8)
+        scales = (
+            torch.rand(
+                (E, N, K // group), generator=gen, dtype=torch.float32
+            )
+            * 0.001
+            + 0.0001
+        )
+        wq_dev, ws_dev = q.to(device), scales.to(device)
+
+        for num_tokens, routing in (
+            (3, "few_tokens"),
+            (9, "uneven"),
+            (40, "uneven"),
+            (40, "single_expert"),
+        ):
+            x = torch.randn(num_tokens, K, generator=gen, dtype=torch.float32)
+            x[:, ::17] *= 32.0
+            x[:, 1::19] *= 0.001
+            x = x.half().to(device)
+            numel = num_tokens * topk
+
+            if routing == "single_expert":
+                topk_ids = torch.full(
+                    (num_tokens, topk), E - 1, dtype=torch.int32
+                )
+            elif routing == "few_tokens":
+                topk_ids = (
+                    torch.arange(numel, dtype=torch.int32) % E
+                ).view(num_tokens, topk)
+            else:
+                counts = torch.randint(0, 5, (E,), generator=gen)
+                topk_ids = torch.repeat_interleave(
+                    torch.arange(E, dtype=torch.int32),
+                    counts.clamp(min=0),
+                )[:numel]
+                if topk_ids.numel() < numel:
+                    topk_ids = torch.cat(
+                        [topk_ids, torch.zeros(numel - topk_ids.numel(),
+                                               dtype=torch.int32)]
+                    )
+                topk_ids = topk_ids[torch.randperm(numel, generator=gen)]
+                topk_ids = topk_ids.view(num_tokens, topk)
+            topk_dev = topk_ids.to(device)
+
+            sorted_ids, expert_ids, num_post = moe_align_block_size(
+                topk_dev, 16, E, None
+            )
+            weights = torch.rand(
+                numel, generator=gen, dtype=torch.float32
+            ).to(device)
+
+            xq, xs = quantize_rowwise(x.float().cpu())
+            wq8 = (q.float() - 128.0).view(E, N, K // group, group)
+
+            for mul_w in (False, True):
+                out = torch.full(
+                    (numel, N), float("nan"), dtype=torch.half, device=device
+                )
+                ops.w8a8_moe_prefill_gemm(
+                    out,
+                    x,
+                    wq_dev,
+                    ws_dev,
+                    sorted_ids,
+                    expert_ids,
+                    num_post,
+                    weights if mul_w else None,
+                    topk,
+                )
+                # Exact quantized math in fp32: int8 dot products over
+                # 64 channels are exact in fp32.
+                flat_experts = topk_ids.view(-1)
+                # int_acc[r, kgroup, n] = sum_k q_x[r,k] * q_w[e,n,k]
+                int_acc = torch.einsum(
+                    "rkg,rngk->rgn",
+                    xq.view(numel // topk, 1, K)
+                    .expand(numel // topk, topk, K)
+                    .reshape(numel, K // group, group)
+                    .float(),
+                    wq8[flat_experts],
+                )
+                expected = (
+                    int_acc
+                    * xs.view(numel // topk, 1, K // group)
+                    .expand(numel // topk, topk, K // group)
+                    .reshape(numel, K // group, 1)
+                    * scales[flat_experts]
+                    .view(numel, N, K // group)
+                    .transpose(1, 2)
+                ).sum(dim=1)
+                if mul_w:
+                    expected = expected * weights.cpu().unsqueeze(1)
+                torch.testing.assert_close(
+                    out.float().cpu(),
+                    expected,
+                    rtol=2e-2,
+                    atol=2e-2,
+                )
+
+
 def test_int8_checkpoint_metadata_is_validated():
     config = PascalW8A16Config.from_config(
         {

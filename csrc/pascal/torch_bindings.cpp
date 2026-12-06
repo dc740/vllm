@@ -42,6 +42,13 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "Tensor weight_scales, Tensor? bias) -> ()");
   ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);
 
+  ops.def(
+      "w8a8_moe_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
+      "Tensor weight_scales, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, Tensor? topk_weights, "
+      "int input_row_div) -> ()");
+  ops.impl("w8a8_moe_prefill_gemm", torch::kCUDA, &w8a8_moe_prefill_gemm);
+
   ops.def("fp16_gemv(Tensor! out, Tensor x, Tensor weight) -> ()");
   ops.impl("fp16_gemv", torch::kCUDA, &fp16_gemv);
 

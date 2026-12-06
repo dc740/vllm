@@ -13,6 +13,7 @@ when group_size is 64: activations are dynamically quantized per token per
 covers every remaining case (non-64 groups or non-fp16 activations).
 """
 
+import os
 from typing import Any
 
 import torch
@@ -250,6 +251,40 @@ class PascalW8A16Experts(TritonWNA16Experts):
             and self.w2_scale.shape == (*w2.shape[:2], w2.size(2) // group)
         )
 
+    def _use_pascal_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        activation: MoEActivation,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+    ) -> bool:
+        # The Triton WNA16 fallback pads every expert's routes to a 64-row
+        # tile; at ~8 tokens/expert that is ~8x wasted fp32 work. The dp4a
+        # path quantizes activations per token per 64-group, so it needs the
+        # weight group granularity to be exactly 64 as well.
+        if hidden_states.size(0) <= _W8A16_BATCHES[-1]:
+            return False
+        if not self._use_pascal_decode(
+            hidden_states[:1],
+            w1,
+            w2,
+            topk_weights,
+            activation,
+            a1q_scale,
+            a2_scale,
+        ):
+            return False
+        return (
+            self.block_shape[1] == 64
+            and hidden_states.size(1) % 64 == 0
+            and w1.size(2) % 64 == 0
+            and w2.size(2) % 64 == 0
+            and os.getenv("VLLM_PASCAL_MOE_PREFILL_W8A8", "1") == "1"
+        )
+
     def apply(
         self,
         output: torch.Tensor,
@@ -268,6 +303,30 @@ class PascalW8A16Experts(TritonWNA16Experts):
         expert_tokens_meta,
         apply_router_weight_on_input: bool,
     ):
+        if self._use_pascal_prefill(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            activation,
+            a1q_scale,
+            a2_scale,
+        ):
+            return self._apply_pascal_prefill(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                workspace13,
+                workspace2,
+                apply_router_weight_on_input,
+            )
+
         if not self._use_pascal_decode(
             hidden_states,
             w1,
@@ -346,6 +405,68 @@ class PascalW8A16Experts(TritonWNA16Experts):
             group,
             padded_batch,
             rows_per_warp,
+        )
+        self.moe_sum(intermediate_cache3, output)
+
+    def _apply_pascal_prefill(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        apply_router_weight_on_input: bool,
+    ):
+        # Same buffer layout as the Triton path: route-major intermediates
+        # reduced by moe_sum. BM=16 caps per-expert padding at 16 rows.
+        E, num_tokens, N, K, top_k_num = self.moe_problem_size(
+            hidden_states, w1, w2, topk_ids
+        )
+        if global_num_experts == -1:
+            global_num_experts = E
+        activation_out_dim = self.adjust_N_for_activation(N, activation)
+
+        intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, N))
+        intermediate_cache2 = _resize_cache(
+            workspace13, (num_tokens * top_k_num, activation_out_dim)
+        )
+        intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
+
+        num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, 16, num_align_experts, expert_map
+        )
+
+        ops.w8a8_moe_prefill_gemm(
+            intermediate_cache1.view(-1, N),
+            hidden_states,
+            w1,
+            self.w1_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None,
+            top_k_num,
+        )
+        self.activation(
+            activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+        ops.w8a8_moe_prefill_gemm(
+            intermediate_cache3.view(-1, K),
+            intermediate_cache2,
+            w2,
+            self.w2_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None if apply_router_weight_on_input else topk_weights,
+            1,
         )
         self.moe_sum(intermediate_cache3, output)
 
