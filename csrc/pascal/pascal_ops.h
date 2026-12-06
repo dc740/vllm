@@ -29,6 +29,20 @@ void paged_attention_v2(
 void w8a16_gemm(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
                 torch::Tensor& weight_scales, int64_t group_size);
 
+// Grouped decode MoE GEMV for canonical uint8(q+128) WNA16 experts.
+// sorted_token_ids/expert_ids use block-size-one moe_align layout. out is
+// indexed by the original flat route id; input_row_div converts that route id
+// to an x row (topk for the gate/up GEMM, one for the down GEMM). If
+// topk_weights is present, output rows are multiplied by the flat route weight.
+void w8a16_moe_gemv(torch::Tensor& out, torch::Tensor& x,
+                    torch::Tensor& weight, torch::Tensor& weight_scales,
+                    torch::Tensor& sorted_token_ids,
+                    torch::Tensor& expert_ids,
+                    torch::Tensor& num_tokens_post_padded,
+                    const std::optional<torch::Tensor>& topk_weights,
+                    int64_t input_row_div, int64_t group_size,
+                    int64_t padded_batch, int64_t rows_per_warp);
+
 // W8A8 grouped dp4a prefill GEMM: dynamically quantizes x[M,K] fp16 per token
 // per 64-channel group and multiplies by the int8 weight [N,kpad] with fp32
 // group scales [N,kpad/64]. Output is fp16 [M,N]; bias is an optional fp16

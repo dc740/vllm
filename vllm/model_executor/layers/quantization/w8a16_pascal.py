@@ -25,6 +25,11 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonWNA16Experts,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     make_wna16_moe_kernel,
@@ -174,6 +179,170 @@ class PascalW8A16Config(QuantizationConfig):
         return None
 
 
+class PascalW8A16Experts(TritonWNA16Experts):
+    """Decode-specific grouped W8A16 expert kernel for small token batches.
+
+    The CUDA path consumes the same uint8(q+128) expert layout as the Triton
+    WNA16 fallback. It uses block-size-one routing metadata, so a batch-one
+    token never pays a 16-row GEMM tile. Weight rows are streamed once per
+    contiguous expert group and shared by all routes in that group.
+    """
+
+    @staticmethod
+    def _rows_per_warp(padded_batch: int) -> int:
+        return 1
+
+    def _use_pascal_decode(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        activation: MoEActivation,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+    ) -> bool:
+        if (
+            hidden_states.size(0) == 0
+            or hidden_states.size(0) > _W8A16_BATCHES[-1]
+            or hidden_states.dtype != torch.half
+            or not hidden_states.is_contiguous()
+            or activation != MoEActivation.SILU
+            or self.activation_config.clamp_limit is not None
+            or a1q_scale is not None
+            or a2_scale is not None
+            or not self.quant_config.use_int8_w8a16
+            or self.w1_zp is not None
+            or self.w2_zp is not None
+            or self.w1_bias is not None
+            or self.w2_bias is not None
+            or self.block_shape is None
+            or self.block_shape[0] != 0
+        ):
+            return False
+        group = self.block_shape[1]
+        return (
+            w1.dtype == torch.uint8
+            and w2.dtype == torch.uint8
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and self.w1_scale is not None
+            and self.w2_scale is not None
+            and self.w1_scale.dtype == torch.float32
+            and self.w2_scale.dtype == torch.float32
+            and self.w1_scale.is_contiguous()
+            and self.w2_scale.is_contiguous()
+            and topk_weights.dtype == torch.float32
+            and topk_weights.is_contiguous()
+            and group % 16 == 0
+            and w1.size(2) % group == 0
+            and w2.size(2) % group == 0
+            and w1.size(2) % 16 == 0
+            and w2.size(2) % 16 == 0
+            and self.w1_scale.shape == (*w1.shape[:2], w1.size(2) // group)
+            and self.w2_scale.shape == (*w2.shape[:2], w2.size(2) // group)
+        )
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta,
+        apply_router_weight_on_input: bool,
+    ):
+        if not self._use_pascal_decode(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            activation,
+            a1q_scale,
+            a2_scale,
+        ):
+            return super().apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+
+        E, num_tokens, N, K, top_k_num = self.moe_problem_size(
+            hidden_states, w1, w2, topk_ids
+        )
+        if global_num_experts == -1:
+            global_num_experts = E
+        activation_out_dim = self.adjust_N_for_activation(N, activation)
+        group = self.block_shape[1]
+        padded_batch = next(b for b in _W8A16_BATCHES if b >= num_tokens)
+        rows_per_warp = self._rows_per_warp(padded_batch)
+
+        intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, N))
+        intermediate_cache2 = _resize_cache(
+            workspace13, (num_tokens * top_k_num, activation_out_dim)
+        )
+        intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
+
+        num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, 1, num_align_experts, expert_map
+        )
+
+        ops.w8a16_moe_gemv(
+            intermediate_cache1.view(-1, N),
+            hidden_states,
+            w1,
+            self.w1_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None,
+            top_k_num,
+            group,
+            padded_batch,
+            rows_per_warp,
+        )
+        self.activation(
+            activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+        ops.w8a16_moe_gemv(
+            intermediate_cache3.view(-1, K),
+            intermediate_cache2,
+            w2,
+            self.w2_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None if apply_router_weight_on_input else topk_weights,
+            1,
+            group,
+            padded_batch,
+            rows_per_warp,
+        )
+        self.moe_sum(intermediate_cache3, output)
+
+
 class PascalW8A16MoEMethod(UnquantizedFusedMoEMethod):
     """On-load symmetric int8 quantization for routed experts.
 
@@ -187,7 +356,7 @@ class PascalW8A16MoEMethod(UnquantizedFusedMoEMethod):
         if group_size <= 0:
             raise ValueError("w8a16_pascal MoE requires grouped scales")
         self.group_size = group_size
-        self.experts_cls = TritonWNA16Experts
+        self.experts_cls = PascalW8A16Experts
 
     @staticmethod
     def _runtime_tensor(

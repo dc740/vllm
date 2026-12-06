@@ -2726,6 +2726,36 @@ def w8a16_gemm(
     torch.ops._pascal_C.w8a16_gemm(out, x, weight, weight_scales, group_size)
 
 
+def w8a16_moe_gemv(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+    group_size: int,
+    padded_batch: int,
+    rows_per_warp: int = 1,
+) -> None:
+    torch.ops._pascal_C.w8a16_moe_gemv(
+        out,
+        x,
+        weight,
+        weight_scales,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        input_row_div,
+        group_size,
+        padded_batch,
+        rows_per_warp,
+    )
+
+
 def w8a8_prefill_gemm(
     out: torch.Tensor,
     x: torch.Tensor,
