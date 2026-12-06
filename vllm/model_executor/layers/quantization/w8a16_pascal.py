@@ -18,6 +18,21 @@ from typing import Any
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEQuantConfig,
+    int8_w8a16_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
+    TritonWNA16Experts,
+)
+from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+    WNA16MoEBackend,
+    make_wna16_moe_kernel,
+)
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -41,6 +56,7 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_weight_attrs,
 )
+from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 # Kernel reads weights and activations as 16-byte vectors, so K is padded to
 # this stride on quantization.
@@ -63,6 +79,7 @@ class PascalW8A16Config(QuantizationConfig):
         modules_to_not_convert: list[str] | None = None,
         checkpoint_format: str | None = None,
         format_version: int | None = None,
+        experts_only: bool = False,
     ) -> None:
         super().__init__()
         if group_size != 0 and group_size not in (16, 32, 64, 128, 256, 512):
@@ -84,6 +101,7 @@ class PascalW8A16Config(QuantizationConfig):
             )
         self.group_size = group_size
         self.modules_to_not_convert = modules_to_not_convert or []
+        self.experts_only = experts_only
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -111,6 +129,7 @@ class PascalW8A16Config(QuantizationConfig):
             ),
             checkpoint_format=checkpoint_format,
             format_version=cls.get_from_keys_or(config, ["format_version"], None),
+            experts_only=cls.get_from_keys_or(config, ["experts_only"], False),
         )
         if result.prequantized:
             fixed_fields = {
@@ -137,14 +156,138 @@ class PascalW8A16Config(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        if isinstance(layer, RoutedExperts):
+            if self.prequantized:
+                raise NotImplementedError(
+                    "w8a16_pascal pre-quantized checkpoints do not cover MoE experts yet"
+                )
+            if is_layer_skipped(prefix, self.modules_to_not_convert):
+                return None
+            return PascalW8A16MoEMethod(layer.moe_config, self.group_size)
         if isinstance(layer, LinearBase):
-            if is_layer_skipped(
+            if self.experts_only or is_layer_skipped(
                 prefix,
                 self.modules_to_not_convert,
             ):
                 return UnquantizedLinearMethod()
             return PascalW8A16LinearMethod(self.group_size, self.prequantized)
         return None
+
+
+class PascalW8A16MoEMethod(UnquantizedFusedMoEMethod):
+    """On-load symmetric int8 quantization for routed experts.
+
+    The Triton WNA16 kernel consumes uint8 values biased by 128. Keeping the
+    weights in that form halves UVA PCIe traffic on Pascal; unlike the linear
+    W8A16 path, activations stay fp16 because decode is weight-bandwidth-bound.
+    """
+
+    def __init__(self, moe, group_size: int) -> None:
+        super().__init__(moe)
+        if group_size <= 0:
+            raise ValueError("w8a16_pascal MoE requires grouped scales")
+        self.group_size = group_size
+        self.experts_cls = TritonWNA16Experts
+
+    @staticmethod
+    def _runtime_tensor(
+        cpu_tensor: torch.Tensor, source: torch.Tensor, use_uva: bool
+    ) -> torch.Tensor:
+        if use_uva:
+            tensor = get_accelerator_view_from_cpu_tensor(cpu_tensor)
+            tensor._vllm_is_uva_offloaded = True
+            return tensor
+        return cpu_tensor.to(source.device)
+
+    def _quantize_weight(
+        self, weight: torch.Tensor, use_uva: bool, chunk_experts: int = 16
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if weight.ndim != 3:
+            raise ValueError(f"expert weight must be 3D, got {weight.shape}")
+        num_experts, rows, k = weight.shape
+        group = self.group_size
+        if k % group:
+            raise ValueError(
+                f"w8a16_pascal MoE K={k} is not divisible by group_size={group}"
+            )
+        qweight_cpu = torch.empty(
+            num_experts, rows, k, dtype=torch.uint8, pin_memory=True
+        )
+        scales_cpu = torch.empty(
+            num_experts, rows, k // group, dtype=torch.float32, pin_memory=True
+        )
+        for expert0 in range(0, num_experts, chunk_experts):
+            expert1 = min(expert0 + chunk_experts, num_experts)
+            w32 = weight[expert0:expert1].float()
+            wg = w32.view(expert1 - expert0, rows, k // group, group)
+            lo, hi = wg.aminmax(dim=3)
+            scales = torch.maximum(lo.abs(), hi.abs()).clamp(min=1e-8) * (1.0 / 127.0)
+            q = (wg / scales.unsqueeze(3)).round().clamp(-127, 127)
+            qweight_cpu[expert0:expert1].copy_(
+                (q + 128).to(torch.uint8).view(expert1 - expert0, rows, k)
+            )
+            scales_cpu[expert0:expert1].copy_(scales)
+        return (
+            self._runtime_tensor(qweight_cpu, weight, use_uva),
+            self._runtime_tensor(scales_cpu, weight, use_uva),
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        w13, w13_scales = self._quantize_weight(
+            layer.w13_weight.data,
+            getattr(layer.w13_weight, "_vllm_is_uva_offloaded", False),
+        )
+        w2, w2_scales = self._quantize_weight(
+            layer.w2_weight.data,
+            getattr(layer.w2_weight, "_vllm_is_uva_offloaded", False),
+        )
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, "w13_scales", w13_scales)
+        replace_parameter(layer, "w2_scales", w2_scales)
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.moe_kernel = make_wna16_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=self.experts_cls,
+            backend=WNA16MoEBackend.TRITON,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def get_fused_moe_quant_config(
+        self, layer: RoutedExperts
+    ) -> FusedMoEQuantConfig | None:
+        return int8_w8a16_moe_quant_config(
+            w1_scale=layer.w13_scales,
+            w2_scale=layer.w2_scales,
+            block_shape=[0, self.group_size],
+        )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
 
 
 class PascalW8A16LinearMethod(LinearMethodBase):

@@ -9,6 +9,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.w8a16_pascal import (
     PascalW8A16Config,
@@ -141,6 +142,24 @@ def test_lazy_prefill_fallback_matches_dequantized_reference():
     weight = wg.view(4, 512)[:, :20].half()
     expected = torch.nn.functional.linear(x, weight, layer.bias)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_experts_only_leaves_linear_weights_unquantized():
+    config = PascalW8A16Config.from_config(
+        {"quant_method": "w8a16_pascal", "experts_only": True}
+    )
+    layer = RowParallelLinear(
+        16,
+        4,
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=config,
+        disable_tp=True,
+    )
+    assert isinstance(layer.quant_method, UnquantizedLinearMethod)
+    assert hasattr(layer, "weight")
+    assert not hasattr(layer, "weight_int8")
 
 
 def test_int8_checkpoint_metadata_is_validated():
