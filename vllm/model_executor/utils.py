@@ -253,6 +253,14 @@ def replace_parameter(
             old_param.data.copy_(new_tensor)
         elif getattr(getattr(layer, "quant_method", None), "uses_meta_device", False):
             old_param.data = new_tensor  # online quantization frees the source
+        elif getattr(old_param, "_vllm_is_uva_offloaded", False) and not getattr(
+            new_tensor, "_vllm_is_uva_offloaded", False
+        ):
+            # UVA storage is host memory, but reports the accelerator as its
+            # device; copying the replacement into it would silently keep the
+            # weight host-resident.
+            old_param.data = new_tensor
+            del old_param._vllm_is_uva_offloaded
         else:
             # a recorded checkpoint layout must keep its storage across reloads
             old_param.data = _in_own_storage(
