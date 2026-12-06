@@ -146,8 +146,9 @@ int8 payload, or 62.5% of fp16 linear-weight storage before padding).
   checkpoint when memory matters.
 - Pre-quantized prefill lazily dequantizes weights, so prefill is slower
   than the retained-fp16 fallback even though decode is unchanged.
-- MoE linears are untouched (`LinearBase` only); no fused-moe method
-  exists.
+- Routed-expert MoE decode has a separate grouped uint8(q+128) W8A16
+  GEMV in `w8a16_moe_gemv.cu`; prefill and unsupported MoE cases still use
+  the Triton WNA16 fallback.
 - bf16 is rejected; a bf16->fp16 cast path is not implemented.
 - Non-default `group_size`/`modules_to_not_convert` are only reachable
   through checkpoint quantization metadata or `--hf-overrides`; there is
