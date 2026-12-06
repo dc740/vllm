@@ -85,6 +85,7 @@ class PascalW8A16Config(QuantizationConfig):
         checkpoint_format: str | None = None,
         format_version: int | None = None,
         experts_only: bool = False,
+        gpu_resident_experts: bool = False,
     ) -> None:
         super().__init__()
         if group_size != 0 and group_size not in (16, 32, 64, 128, 256, 512):
@@ -107,6 +108,7 @@ class PascalW8A16Config(QuantizationConfig):
         self.group_size = group_size
         self.modules_to_not_convert = modules_to_not_convert or []
         self.experts_only = experts_only
+        self.gpu_resident_experts = gpu_resident_experts
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -135,6 +137,9 @@ class PascalW8A16Config(QuantizationConfig):
             checkpoint_format=checkpoint_format,
             format_version=cls.get_from_keys_or(config, ["format_version"], None),
             experts_only=cls.get_from_keys_or(config, ["experts_only"], False),
+            gpu_resident_experts=cls.get_from_keys_or(
+                config, ["gpu_resident_experts"], False
+            ),
         )
         if result.prequantized:
             fixed_fields = {
@@ -168,7 +173,9 @@ class PascalW8A16Config(QuantizationConfig):
                 )
             if is_layer_skipped(prefix, self.modules_to_not_convert):
                 return None
-            return PascalW8A16MoEMethod(layer.moe_config, self.group_size)
+            return PascalW8A16MoEMethod(
+                layer.moe_config, self.group_size, self.gpu_resident_experts
+            )
         if isinstance(layer, LinearBase):
             if self.experts_only or is_layer_skipped(
                 prefix,
@@ -351,18 +358,18 @@ class PascalW8A16MoEMethod(UnquantizedFusedMoEMethod):
     W8A16 path, activations stay fp16 because decode is weight-bandwidth-bound.
     """
 
-    def __init__(self, moe, group_size: int) -> None:
+    def __init__(self, moe, group_size: int, gpu_resident: bool = False) -> None:
         super().__init__(moe)
         if group_size <= 0:
             raise ValueError("w8a16_pascal MoE requires grouped scales")
         self.group_size = group_size
         self.experts_cls = PascalW8A16Experts
+        self.gpu_resident = gpu_resident
 
-    @staticmethod
     def _runtime_tensor(
-        cpu_tensor: torch.Tensor, source: torch.Tensor, use_uva: bool
+        self, cpu_tensor: torch.Tensor, source: torch.Tensor, use_uva: bool
     ) -> torch.Tensor:
-        if use_uva:
+        if use_uva and not self.gpu_resident:
             tensor = get_accelerator_view_from_cpu_tensor(cpu_tensor)
             tensor._vllm_is_uva_offloaded = True
             return tensor
