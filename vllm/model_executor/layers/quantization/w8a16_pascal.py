@@ -373,7 +373,12 @@ class PascalW8A16MoEMethod(UnquantizedFusedMoEMethod):
             tensor = get_accelerator_view_from_cpu_tensor(cpu_tensor)
             tensor._vllm_is_uva_offloaded = True
             return tensor
-        return cpu_tensor.to(source.device)
+        tensor = cpu_tensor.to(source.device)
+        if use_uva:
+            # The source was offloaded, so the loader's device context would
+            # re-offload this replacement after processing; keep it resident.
+            tensor._vllm_keep_device_resident = True
+        return tensor
 
     def _quantize_weight(
         self, weight: torch.Tensor, use_uva: bool, chunk_experts: int = 16
