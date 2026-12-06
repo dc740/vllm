@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pre-quantized W8A16 Pascal checkpoint loading."""
 
+import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -192,6 +193,76 @@ def test_moe_int8_grouped_quantization_roundtrip():
     dequantized = (qweight.float() - 128.0) * scales.repeat_interleave(4, dim=2)
     max_error = float(scales.max() / 2) * 1.01
     torch.testing.assert_close(dequantized, weight.float(), rtol=0, atol=max_error)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_moe_gemv_decode_kernel_matches_fp32_reference():
+    from vllm import _custom_ops as ops
+
+    torch.cuda.manual_seed(0)
+    device = torch.device("cuda")
+    group = 16
+    topk = 2
+    E, N, K = 5, 34, 64
+    gen = torch.Generator(device="cpu").manual_seed(3)
+    q = torch.randint(0, 256, (E, N, K), generator=gen, dtype=torch.uint8)
+    scales = (
+        torch.rand((E, N, K // group), generator=gen, dtype=torch.float32) * 0.001
+        + 0.0001
+    )
+
+    for batch in (1, 2, 4, 8):
+        rows = batch * topk
+        x = torch.randn(batch, K, generator=gen, dtype=torch.float32)
+        # Adversarial activation magnitudes remain exactly representable in fp16.
+        x[:, ::17] *= 128.0
+        x[:, 1::19] *= 0.001
+        x = x.half().to(device)
+
+        for routing in ("distinct", "single_expert"):
+            if routing == "distinct":
+                experts = torch.arange(rows, dtype=torch.int32) % E
+            else:
+                experts = torch.full((rows,), E - 1, dtype=torch.int32)
+            order = torch.argsort(experts)
+            sorted_ids = order.to(torch.int32).to(device)
+            expert_ids = experts[order].to(device)
+            num_post = torch.tensor([rows], dtype=torch.int32, device=device)
+            weights = torch.rand(rows, generator=gen, dtype=torch.float32).to(device)
+            out = torch.empty(rows, N, dtype=torch.half, device=device)
+
+            ops.w8a16_moe_gemv(
+                out,
+                x,
+                q.to(device),
+                scales.to(device),
+                sorted_ids,
+                expert_ids,
+                num_post,
+                weights,
+                topk,
+                group,
+                next(b for b in (1, 2, 4, 8) if b >= batch),
+                1,
+            )
+
+            x32 = x.float().cpu()
+            q32 = (q.float() - 128.0).view(E, N, K // group, group)
+            w32 = (q32 * scales.unsqueeze(3)).view(E, N, K)
+            expected = torch.empty(rows, N, dtype=torch.float32)
+            sorted_cpu = sorted_ids.cpu()
+            experts_cpu = expert_ids.cpu()
+            weights_cpu = weights.cpu()
+            for pos in range(rows):
+                route = int(sorted_cpu[pos])
+                token = route // topk
+                expected[route] = (
+                    x32[token] @ w32[int(experts_cpu[pos])].T
+                ) * weights_cpu[route]
+
+            torch.testing.assert_close(
+                out.float().cpu(), expected, rtol=2e-2, atol=2e-2
+            )
 
 
 def test_int8_checkpoint_metadata_is_validated():
