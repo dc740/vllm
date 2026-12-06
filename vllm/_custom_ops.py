@@ -2726,6 +2726,14 @@ def w8a16_gemm(
     torch.ops._pascal_C.w8a16_gemm(out, x, weight, weight_scales, group_size)
 
 
+def fp16_gemv(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> None:
+    torch.ops._pascal_C.fp16_gemv(out, x, weight)
+
+
 def w8a16_moe_gemv(
     out: torch.Tensor,
     x: torch.Tensor,

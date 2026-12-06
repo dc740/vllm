@@ -42,6 +42,9 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
       "Tensor weight_scales, Tensor? bias) -> ()");
   ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);
 
+  ops.def("fp16_gemv(Tensor! out, Tensor x, Tensor weight) -> ()");
+  ops.impl("fp16_gemv", torch::kCUDA, &fp16_gemv);
+
   ops.def(
       "pascal_gdn_decode(Tensor! out, Tensor mixed_qkv, Tensor a, Tensor b, "
       "Tensor A_log, Tensor dt_bias, Tensor! state, Tensor ssm_state_indices, "

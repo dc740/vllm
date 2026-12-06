@@ -690,6 +690,18 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         layer.use_skinny_gemm = True
 
 
+@functools.cache
+def _pascal_fp16_gemv_available() -> bool:
+    """sm61 fp16 decode GEMV (`_pascal_C::fp16_gemv`) runtime availability."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability()
+    except Exception:
+        return False
+    return major == 6
+
+
 def cuda_unquantized_gemm(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -705,6 +717,22 @@ def cuda_unquantized_gemm(
         and x.dim() == 2
     ):
         return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+    if (
+        bias is None
+        and x.dim() == 2
+        and x.shape[0] <= 8
+        and x.dtype == torch.half
+        and weight.dtype == torch.half
+        and weight.shape[1] % 8 == 0
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and _pascal_fp16_gemv_available()
+    ):
+        out = torch.empty(
+            x.shape[0], weight.shape[0], dtype=torch.half, device=x.device
+        )
+        ops.fp16_gemv(out, x, weight)
+        return out
     return torch.nn.functional.linear(x, weight, bias)
 
 

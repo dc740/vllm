@@ -52,6 +52,11 @@ void w8a8_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
                        torch::Tensor& weight, torch::Tensor& weight_scales,
                        const std::optional<torch::Tensor>& bias);
 
+// FP16 decode GEMV for pre-sm80 CUDA: fp16 weight [N,K], fp16 x [B,K] with
+// B in [1,8], fp16 out [B,N]. Warp-per-row streaming kernel with fp32
+// accumulation; K must be a multiple of 8.
+void fp16_gemv(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight);
+
 // Gated DeltaNet decode recurrence for pre-sm70 CUDA. One launch covers the
 // whole decode batch: out [B, value_heads, 128] activation dtype, mixed_qkv
 // post-conv packed rows [B, 2*key_heads*128 + value_heads*128], a/b gate
