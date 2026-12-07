@@ -1,3 +1,164 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-pp3-production`
+
+**Purpose.** Final validated Qwen4-35B-A3B production branch for Pascal. This is
+the recommended entry point for the fork unless you are bisecting the development
+history or working on the earlier dense/hybrid Qwen3.5 line.
+
+**Validated topology.** Three Tesla P40 GPUs (Pascal, sm61), pipeline-parallel 3,
+tensor-parallel 1, fp16 activations/KV, text-only mode, CUDA graphs enabled, group64
+`w8a16_pascal` dense quantization, int8 routed experts resident on GPU, maximum
+model length 262144, three concurrent full-length sequence slots. Prefix caching
+is disabled in the validated configuration.
+
+Validated build/target context for this fork is CUDA 12.9, torch 2.15, and Tesla P40 (Pascal, sm61) hardware. Pascal targets must be requested explicitly (for example `TORCH_CUDA_ARCH_LIST=6.1`); CUDA 13 removed Pascal support.
+
+## What the final branch contains
+
+- The complete sm61 base: Pascal build metadata, `_pascal_C`, `CUDA_PAGED_ATTN`,
+  torch/Triton fallbacks, hybrid kernel-block decode, and architecture-specific
+  correctness fixes.
+- Dense W8A16 decode and group64 W8A8 dp4a prefill for linear layers.
+- On-load int8 routed-expert quantization, decode-grouped MoE GEMV, and routed
+  W8A8 dp4a MoE prefill.
+- Pascal fp16 skinny GEMV for HyperConnection projections, routers, and lm_head.
+- Pascal GDN decode recurrence for the hybrid layers.
+- fp16 QSA sparse attention for Qwen4 full-attention layers.
+- Pipeline-parallel token-broadcast stream synchronization.
+- Persistent top-k single-CTA fallback for low-shared-memory Pascal devices,
+  removing the former 131072-token ingestion wall.
+
+## Production performance — validated final configuration
+
+### Decode
+
+Batch-1 serve-mode decode is approximately **43 tok/s**. Long-context resident
+measurements are flat:
+
+| resident context tokens | batch-1 decode tok/s |
+|---:|---:|
+| 8k | 41.0 |
+| 32k | 40.7 |
+| 64k | 40.4 |
+| 131k | 40.0 |
+| 262k | 38.9 |
+
+Two concurrent decode streams sustain approximately **78 tok/s aggregate** in
+steady-state decode.
+
+### Prefill ingestion and TTFT
+
+| prompt/context tokens | ingestion tok/s | example TTFT |
+|---:|---:|---:|
+| 8k-32k | 1534 | 8k in 5.3s |
+| 64k | 1372 | |
+| 131k | 1170 | 132k in 111s |
+| 200k | 1030 | |
+| 262k | 915 | 262k in 286s |
+
+Long prompts are batch ingestion jobs, not interactive latency: continuous
+batching shares the pipeline, and a request behind a 100k+ prompt waits for that
+ingestion work.
+
+### Capacity and quality
+
+- Maximum validated context: **262144 tokens**. This is a memory-validated serving
+  limit, not a RoPE scaling trick; the model's native context is larger.
+- KV pool: approximately **871k tokens** in the production memory layout.
+- Three concurrent full-length 262144-token slots fit.
+- Realistic agent-chat retrieval: **6/6 correct at 64k and 131k** in the validated
+  production gate.
+
+## Performance journey
+
+- Initial Qwen4 correctness scaffold: about **2.7 tok/s** decode.
+- Final production serve-mode decode: about **43 tok/s** batch 1.
+- Initial production-shaped prefill bottleneck: about **53 tok/s**.
+- Final production ingestion: **915-1534 tok/s**, depending on prompt length.
+
+Useful comparisons, keeping features and measurement shape distinct:
+
+- llama.cpp q4 single-stream reference: about **56 tok/s**, but without vLLM
+  continuous batching and serving features.
+- Earlier vLLM TP2 batch-8 aggregate: **94.25 tok/s** in the intermediate eager
+  measurement; the final validated production target is PP3, not TP2.
+
+## Kernel-level measurements behind the branch
+
+| kernel/path | Tesla P40 result |
+|---|---|
+| dp4a int8 GEMM | 22-24 TOPS core / 14-16 TOPS production |
+| cuBLAS fp16 comparison | 3.7-4.3 TOPS |
+| GDN recurrence | 5.83x versus Triton at batch 1 |
+| QSA sparse attention | 13x versus dense at 256k context |
+| MoE W8A8 prefill kernel | 92x versus misconfigured Triton / 2.9x versus best-tuned Triton at M=256 |
+| fp16 GEMV | 315.9 GB/s versus cuBLAS 54.7 GB/s at batch 1 |
+
+These are kernel-level or microbenchmark numbers; use the end-to-end tables above
+for serving expectations.
+
+## Negative results and dead ends
+
+- **CUDA graphs on saturated dense fp16 eager serving:** measured non-kernel time
+  was only 0.27-0.73% of decode, so manual graph work was correctly rejected for
+  that workload. The final Qwen4 workload is different: int8 quantization made it
+  host-dispatch-bound, and vLLM CUDA graphs are a major win. Do not copy either
+  conclusion without identifying the bottleneck first.
+- **Triton WNA16 for int8 experts:** the first implementation regressed batch-1
+  decode to 0.323x of fp16 because it paid fp32 dequant arithmetic and a 16-row
+  tile for one row. Even the best-tuned Triton shape remained far behind the
+  custom dp4a prefill kernel.
+- **Expert caching:** closed as a primary optimization. Real routing is diffuse
+  (about 198 of 256 experts touched per layer over a 64-token batch-8 trace), LRU
+  thrashes across 40 layers, and practical cache budgets cannot beat the guaranteed
+  byte reduction of static int8 residency.
+- **Prefix caching:** disabled in production measurement because cached-prefix
+  block reuse collapsed usable hybrid KV capacity in the QSA/GDN layout and lacks
+  a dedicated correctness gate for this stack.
+
+## Limitations and honest caveats
+
+- The validated topology is narrow: Tesla P40 (Pascal, sm61), PP3/TP1, fp16,
+  group64 quantization, CUDA graphs, text-only Qwen4-35B-A3B. Other parallelisms,
+  models, dtypes, or GPUs are not production-validated by this branch.
+- The model's native context is 1048576 tokens; 262144 is the validated memory
+  limit on three 24GB-class P40 GPUs. No RoPE extension or quality-diluting context
+  trick is used.
+- Strict single-fact needle retrieval was not robust in an earlier 16k/32k probe.
+  The positive production claim is the measured realistic agent-chat retrieval
+  result above, not perfect arbitrary needle recall.
+- During overlap of a second long prefill, decode delivery for the resident request
+  can drop sharply (about 2 tok/s in the PP3 validation note) because prefill and
+  decode share pipeline latency. The approximately 78 tok/s batch-2 figure is for
+  steady-state concurrent decode, not long-prefill overlap.
+- CUDA-graph capture consumes memory that would otherwise be KV cache. The final
+  capacity numbers already belong to the validated graph-enabled configuration.
+- QSA CUDA coverage is head_dim 256 fp16 with contiguous aligned strides and evenly
+  grouped heads; HiSparse physical indices are unsupported.
+- W8A8 fast paths require group64/fp16 and the supported expert layout. bf16 is
+  rejected rather than silently converted. Pre-quantized routed-expert checkpoints
+  are not implemented; expert quantization is on-load.
+- MTP/speculative decode, multimodal vision, GDN prefill scan replacement, and
+  mixed prefill/decode GDN rows are outside the validated production envelope.
+
+## Branch map
+
+Main production lineage:
+
+`pascal-sm61` → `w8a16-linear-prototype` → `w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production` → `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`
+
+Side branches retained for archaeology and bisection:
+
+- `pascal-manual-cudagraph` — negative CUDA-graph measurement for saturated dense
+  fp16 eager decode.
+- `pascal-gdn-integration` — first GDN recurrence integration before the
+  quantization merge.
+- `qwen4-moe-decode-speed` — early QSA port before the MoE production line.
+
+The upstream vLLM README continues below this fork-specific section.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
