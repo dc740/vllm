@@ -1,3 +1,57 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-moe-prefill-qsa`
+
+**Purpose.** Integration point for the complete Pascal Qwen4 kernel stack before
+pipeline-parallel production hardening: int8 dense/expert quantization, fp16
+skinny GEMV, MoE dp4a prefill, GDN decode recurrence, and fp16 QSA sparse attention.
+
+**Lineage position.** `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` →
+`qwen4-moe-prefill` → **this branch** → `pp3-stream-fix` → `qwen4-pp3-production`.
+It supersedes the early `qwen4-moe-decode-speed` side branch by rebasing the same
+QSA work onto the full MoE performance line.
+
+## What this branch adds on top of `qwen4-moe-prefill`
+
+- The Pascal fp16 QSA sparse-attention kernel and its integration with the Qwen4
+  indexer/cache machinery.
+- Pascal-specific QSA fixes: smaller scoring tiles for the 48 KiB shared-memory
+  limit, no unsupported eviction hints, zero-copy output-gate reshape, and fp16
+  indexer/cache paths.
+- Sparse attention beyond the 2048-token indexer budget while retaining fp32
+  softmax statistics.
+
+## Validation and measured result
+
+- Tiny QSA smoke passes, including batch determinism.
+- Sparse-regime logprob validation beyond the 2048 budget matches the validated
+  reference token sequence exactly, with only small engine-version floating-point
+  noise in prompt logprobs.
+- Real Qwen4 QSA load/generation passes with exact batch determinism.
+- Kernel-level QSA sparse attention is **13x versus dense attention at 256k
+  context**.
+
+CUDA graphs are validated later in the production topology. That graph win is
+specific to the host-bound int8 hybrid workload and does not contradict the
+earlier negative dense fp16 result.
+
+## Honest quality caveat
+
+An early strict single-fact needle probe at 16k/32k was not robust, even though
+combined multi-part retrieval worked. Treat long-context QSA retrieval as a
+workload-specific quality property, not as magic perfect recall. The final
+production branch uses the realistic agent-chat retrieval gate described there.
+
+## Limitations
+
+- Still missing the pipeline-parallel token-broadcast stream fix.
+- Still missing the persistent-topk single-CTA fallback for low-shared-memory
+  Pascal devices; without it, long rows hit the 131072-token ingestion wall that
+  the final branch removes.
+- QSA CUDA coverage remains narrow: fp16, head_dim 256, aligned contiguous
+  strides, evenly grouped heads, and no HiSparse physical-index mode.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
