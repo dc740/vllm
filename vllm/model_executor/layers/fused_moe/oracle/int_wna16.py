@@ -615,7 +615,7 @@ def make_wna16_moe_kernel(
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
-    assert experts_cls in allowed_experts
+    assert any(issubclass(experts_cls, cls) for cls in allowed_experts)
 
     return make_moe_kernel(
         moe_quant_config,

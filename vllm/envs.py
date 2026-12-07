@@ -135,6 +135,8 @@ if TYPE_CHECKING:
     VLLM_FASTSAFETENSORS_QUEUE_SIZE: int = 0
     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
+    VLLM_PASCAL_FORCE_TRITON_PREFILL: bool = False
+    VLLM_PASCAL_GDN_DECODE: bool = True
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -1267,6 +1269,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set to 1 for serial warmup. Does not affect runtime JIT or autotuning.
     "VLLM_TRITON_JIT_WARMUP_NUM_THREADS": lambda: int(
         os.getenv("VLLM_TRITON_JIT_WARMUP_NUM_THREADS", "4")
+    ),
+    # If set, use the tuned Triton prefill kernel instead of torch SDPA on
+    # pre-sm70 CUDA. Intended for A/B measurement; torch SDPA is much faster
+    # on Pascal for the fp16 causal no-sliding-window prefill shapes it covers.
+    "VLLM_PASCAL_FORCE_TRITON_PREFILL": lambda: (
+        os.environ.get("VLLM_PASCAL_FORCE_TRITON_PREFILL", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # If set (default), use the Pascal CUDA GDN decode recurrence kernel
+    # instead of the Triton FLA packed decode on pre-sm70 CUDA. Set to 0 for
+    # A/B measurement against the Triton path.
+    "VLLM_PASCAL_GDN_DECODE": lambda: (
+        os.environ.get("VLLM_PASCAL_GDN_DECODE", "1").strip().lower()
+        not in ("0", "false")
     ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (

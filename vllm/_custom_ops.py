@@ -2711,6 +2711,196 @@ if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_wna16_marlin_
         )
 
 
+def paged_attention_v1(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    num_kv_heads: int,
+    scale: float,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+    max_seq_len: int,
+    alibi_slopes: torch.Tensor | None,
+    kv_cache_dtype: str,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    tp_rank: int = 0,
+    blocksparse_local_blocks: int = 0,
+    blocksparse_vert_stride: int = 0,
+    blocksparse_block_size: int = 0,
+    blocksparse_head_sliding_step: int = 0,
+) -> None:
+    torch.ops._pascal_C.paged_attention_v1(
+        out, query, key_cache, value_cache, num_kv_heads, scale, block_tables,
+        seq_lens, block_size, max_seq_len, alibi_slopes, kv_cache_dtype,
+        k_scale, v_scale, tp_rank, blocksparse_local_blocks,
+        blocksparse_vert_stride, blocksparse_block_size,
+        blocksparse_head_sliding_step)
+
+
+def paged_attention_v2(
+    out: torch.Tensor,
+    exp_sums: torch.Tensor,
+    max_logits: torch.Tensor,
+    tmp_out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    num_kv_heads: int,
+    scale: float,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+    max_seq_len: int,
+    alibi_slopes: torch.Tensor | None,
+    kv_cache_dtype: str,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    tp_rank: int = 0,
+    blocksparse_local_blocks: int = 0,
+    blocksparse_vert_stride: int = 0,
+    blocksparse_block_size: int = 0,
+    blocksparse_head_sliding_step: int = 0,
+) -> None:
+    torch.ops._pascal_C.paged_attention_v2(
+        out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,
+        num_kv_heads, scale, block_tables, seq_lens, block_size, max_seq_len,
+        alibi_slopes, kv_cache_dtype, k_scale, v_scale, tp_rank,
+        blocksparse_local_blocks, blocksparse_vert_stride,
+        blocksparse_block_size, blocksparse_head_sliding_step)
+
+
+def w8a16_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    group_size: int,
+) -> None:
+    torch.ops._pascal_C.w8a16_gemm(out, x, weight, weight_scales, group_size)
+
+
+def fp16_gemv(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> None:
+    torch.ops._pascal_C.fp16_gemv(out, x, weight)
+
+
+def w8a16_moe_gemv(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+    group_size: int,
+    padded_batch: int,
+    rows_per_warp: int = 1,
+) -> None:
+    torch.ops._pascal_C.w8a16_moe_gemv(
+        out,
+        x,
+        weight,
+        weight_scales,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        input_row_div,
+        group_size,
+        padded_batch,
+        rows_per_warp,
+    )
+
+
+def w8a8_prefill_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> None:
+    torch.ops._pascal_C.w8a8_prefill_gemm(out, x, weight, weight_scales, bias)
+
+
+def w8a8_moe_prefill_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+) -> None:
+    torch.ops._pascal_C.w8a8_moe_prefill_gemm(
+        out,
+        x,
+        weight,
+        weight_scales,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        input_row_div,
+    )
+
+
+def pascal_gdn_decode(
+    out: torch.Tensor,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    key_heads: int,
+    value_heads: int,
+) -> None:
+    torch.ops._pascal_C.pascal_gdn_decode(
+        out, mixed_qkv, a, b, A_log, dt_bias, state, ssm_state_indices,
+        key_heads, value_heads)
+
+
+def pascal_gdn_decode_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_gdn_decode")
+
+
+def pascal_qsa_sparse_attention(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    output_gate: torch.Tensor,
+    compress_ratio: int,
+    chunks: int = 64,
+    q_tile: int = 2,
+    softmax_scale: float | None = None,
+) -> None:
+    if softmax_scale is None:
+        softmax_scale = query.shape[-1] ** -0.5
+    torch.ops._pascal_C.pascal_qsa_sparse_attention(
+        out, query, key_cache, value_cache, indices, positions, block_table,
+        token_to_req, output_gate, compress_ratio, chunks, q_tile, softmax_scale)
+
+
+def pascal_qsa_sparse_attention_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_qsa_sparse_attention")
+
+
 def reshape_and_cache(
     key: torch.Tensor,
     value: torch.Tensor,

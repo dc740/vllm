@@ -54,7 +54,6 @@ def _fused_mm_input_norm_kernel(
         x_ptr + offs,
         mask=mask,
         other=0,
-        eviction_policy="evict_first",
     ).to(tl.float32)
     w = tl.load(w_ptr + c, mask=mask, other=0).to(tl.float32)
     b = tl.load(b_ptr + c, mask=mask, other=0).to(tl.float32)
@@ -62,7 +61,6 @@ def _fused_mm_input_norm_kernel(
         y_ptr + offs,
         x * w + b,
         mask=mask,
-        eviction_policy="evict_first",
     )
 
 

@@ -51,6 +51,7 @@ QuantizationMethods = Literal[
     "mxfp8",
     "lut_b_moe",
     "mxfp4_hadamard32",
+    "w8a16_pascal",
 ]
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
@@ -159,6 +160,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .online.base import OnlineQuantizationConfig
     from .torchao import TorchAOConfig
     from .w4afp8 import W4AFP8Config
+    from .w8a16_pascal import PascalW8A16Config
 
     method_to_config: dict[str, type[QuantizationConfig]] = {
         "awq": AutoAWQConfig,
@@ -187,6 +189,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "inkling2": Inkling2QuantConfig,
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,
+        "w8a16_pascal": PascalW8A16Config,
         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the
         # ModelOpt MXFP8 config (same format). The "mxfp8" online shorthand
         # below only applies to the `--quantization mxfp8` CLI path.

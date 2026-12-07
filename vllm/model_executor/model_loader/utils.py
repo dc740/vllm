@@ -248,9 +248,12 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                 ).copy_(p.data)
 
             # parameter is UVA offloaded, but was replaced with a new device tensor
-            # re-offload it to CPU using UVA
-            if name in uva_offloaded_parameters and not getattr(
-                p, "_vllm_is_uva_offloaded", False
+            # re-offload it to CPU using UVA, unless the replacement explicitly
+            # opts out (quantized runtime tensors meant to stay device-resident)
+            if (
+                name in uva_offloaded_parameters
+                and not getattr(p, "_vllm_is_uva_offloaded", False)
+                and not getattr(p, "_vllm_keep_device_resident", False)
             ):
                 cpu_data = torch.empty_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
