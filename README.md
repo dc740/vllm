@@ -1,3 +1,65 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `pascal-production`
+
+**Purpose.** Production endpoint for the dense/hybrid Qwen3.5-4B Pascal line. It
+combines the sm61 base, W8A16 decode, pre-quantized checkpoints, W8A8 dp4a prefill,
+and the CUDA GDN decode recurrence.
+
+**Lineage position.** Merge point after `prefill-int8-gemm` and
+`pascal-gdn-integration`, and the immediate base for `qwen4-port`. Main line:
+`pascal-sm61` → `w8a16-linear-prototype` → `w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production` → `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`.
+
+## Validated Qwen3.5-4B results
+
+Hardware: Tesla P40 (Pascal, sm61). Model class: Qwen3.5-4B dense/hybrid,
+fp16 activations, `CUDA_PAGED_ATTN`, pre-quantized group-64 `w8a16_pascal` weights.
+
+### Throughput and memory
+
+| metric | fp16 baseline | quantized Pascal stack |
+|---|---:|---:|
+| prefill at 2k | 663 tok/s | 1042 tok/s |
+| prefill at 8k | 530 tok/s | 924 tok/s |
+| prefill at 32k | 435 tok/s | 699 tok/s |
+| decode at 8k | 25.6 tok/s | 39.0 tok/s |
+| model weight memory | 12.7GB | 5.3GB |
+
+The prefill improvement is 1.57-1.74x from W8A8 dp4a. TP2 adds a further
+1.83-1.86x prefill scaling in the validated configuration. Decode improvement is
+from W8A16 weight streaming. The hybrid decode line improved from 3.0 to 28.5
+tok/s at 32k after the kernel-block/hybrid decode and quantization fixes.
+
+### Context and quality
+
+- The quantized model reaches 262144 tokens of context in the validated memory
+  envelope; the fp16 configuration runs out of memory at 131072.
+- Teacher-forced quality evaluation shows no significant regression.
+- Strict long-context retrieval is 9/9 at 262k, token-identical to fp16 in the
+  validated gate.
+
+## Negative results worth keeping
+
+- Manual CUDA graphs were measured and rejected for the early dense fp16 eager
+  path: non-kernel time was only 0.24-0.36 ms per decode step, or 0.27-0.73%.
+  That result does not invalidate graphs for the later host-bound int8 Qwen4
+  workload; it means graphs were not the right optimization for this saturated
+  dense fp16 serving shape.
+- GDN prefill scan integration was not productionized: the workspace is linear in
+  prompt length and needs a streaming/fused rework. Only decode recurrence is
+  replaced here.
+
+## Limitations
+
+- This is not the Qwen4 MoE branch; routed-expert quantization and QSA arrive in
+  the Qwen4 lineage.
+- W8A8 prefill requires group64 and fp16 activations. Other group sizes/dtypes
+  use the fp16 fallback.
+- GDN prefill, speculative decode, and mixed-step decode rows remain on their
+  existing Triton paths.
+- bf16 is rejected by the Pascal quantization config rather than silently cast.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
