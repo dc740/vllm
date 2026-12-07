@@ -1,3 +1,45 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-moe-decode-speed`
+
+**Purpose.** Early fp16 QSA sparse-attention port for Qwen4 on Pascal. Despite the
+branch name, its important content is the sparse-attention kernel path, not the
+later MoE decode optimization stack.
+
+**Lineage position.** Side branch off `qwen4-port`. The same QSA series was later
+rebased onto the full quantization/prefill line as `qwen4-moe-prefill-qsa`; that
+later branch, not this one, is the production ancestor.
+
+## What this branch changes
+
+- Adds `pascal_qsa_sparse_attention`, a batched fp16 sparse-attention CUDA kernel
+  over vLLM paged K/V for the Qwen4 head geometry.
+- Resolves request-relative selected tokens through the block table and uses fp32
+  softmax statistics while streaming fp16 K/V.
+- Relaxes the upstream BF16-only path enough to run fp16 Q/K/V and fp16 indexer
+  state on Pascal.
+- Shrinks QSA prefill indexer scoring tiles to fit Pascal's 48 KiB per-block
+  shared-memory limit.
+- Removes unsupported cache-eviction hints and adapts the output-gate layout for
+  the CUDA op.
+
+## Measured kernel result
+
+The Pascal QSA sparse-attention path is **13x versus dense attention at 256k
+context** in the kernel-level comparison used for this branch series. The win is
+attention compute and K/V read bandwidth; QSA does not remove the need to keep
+the underlying KV pages resident.
+
+## Limitations
+
+- Does not include the MoE int8, fp16 GEMV, MoE prefill, pipeline-stream, or
+  persistent-topk production work.
+- QSA CUDA coverage is narrow: fp16 tensors, head_dim 256, contiguous aligned
+  strides, evenly grouped query heads, and no HiSparse physical-index mode.
+- This side branch is superseded by `qwen4-moe-prefill-qsa` and should be read as
+  history unless specifically bisecting the QSA port.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
