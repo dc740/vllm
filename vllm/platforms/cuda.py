@@ -165,6 +165,13 @@ def _get_backend_priorities(
                 AttentionBackendEnum.TURBOQUANT,
             ]
         else:
+            if device_capability < DeviceCapability(7, 0):
+                # FlashAttention and FlashInfer have no Pascal kernels. Prefer
+                # the paged-cache fallback; keep Triton as a portable fallback.
+                return [
+                    AttentionBackendEnum.CUDA_PAGED_ATTN,
+                    AttentionBackendEnum.TRITON_ATTN,
+                ]
             return [
                 *(
                     [AttentionBackendEnum.TRITON_FLASH_ATTN]
@@ -290,6 +297,9 @@ class CudaPlatformBase(Platform):
             )
         with contextlib.suppress(ImportError):
             import vllm._moe_C_stable_libtorch  # noqa: F401
+        with contextlib.suppress(ImportError):
+            # Present only in builds that target pre-Volta architectures.
+            import vllm._pascal_C  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:

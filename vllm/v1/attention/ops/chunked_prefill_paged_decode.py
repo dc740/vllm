@@ -20,6 +20,11 @@ logger = init_logger(__name__)
 
 float8_info = torch.finfo(current_platform.fp8_dtype())
 
+# ld.global evict_last needs sm70; use plain loads on Pascal
+KV_LOAD_EVICTION_POLICY = tl.constexpr(
+    "evict_last" if not current_platform.is_cuda()
+    or current_platform.has_device_capability(70) else "")
+
 
 def has_native_kv_cache_layout(
     key_cache: torch.Tensor,
@@ -213,26 +218,26 @@ def kernel_paged_attention_2d(
                 key_cache_ptr + k_offset,
                 mask=dim_mask[:, None] & kv_load_mask[None, :],
                 other=0.0,
-                eviction_policy="evict_last",
+                eviction_policy=KV_LOAD_EVICTION_POLICY,
             )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
                 mask=dim_mask[None, :] & kv_load_mask[:, None],
                 other=0.0,
-                eviction_policy="evict_last",
+                eviction_policy=KV_LOAD_EVICTION_POLICY,
             )
         else:
             K_load = tl.load(
                 key_cache_ptr + k_offset,
                 mask=dim_mask[:, None],
                 other=0.0,
-                eviction_policy="evict_last",
+                eviction_policy=KV_LOAD_EVICTION_POLICY,
             )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
                 mask=dim_mask[None, :],
                 other=0.0,
-                eviction_policy="evict_last",
+                eviction_policy=KV_LOAD_EVICTION_POLICY,
             )
 
         if K_load.dtype.is_fp8():

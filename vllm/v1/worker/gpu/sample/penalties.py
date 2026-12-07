@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -279,6 +280,31 @@ def bincount(
     prompt_bin_mask.index_fill_(0, idx_long, 0)
     output_bin_counts.index_fill_(0, idx_long, 0)
     num_tokens = expanded_idx_mapping.shape[0]
+    if current_platform.is_cuda() and not current_platform.has_device_capability(70):
+        # tl.atomic_* emits sm70+ PTX; use equivalent torch ops on Pascal.
+        vocab_size = output_bin_counts.shape[1]
+        req = expanded_idx_mapping.long()
+        row = all_token_ids.index_select(0, req)
+        L = min(row.shape[1], max_prefill_len)
+        pos = torch.arange(L, device=row.device)
+        toks = row[:, :L].long().clamp(0, vocab_size - 1)
+        pl = prompt_len[req].unsqueeze(1)
+        fl = prefill_len[req].unsqueeze(1)
+        words = prompt_bin_mask.shape[1]
+        presence = torch.zeros(
+            num_tokens, words * 32, dtype=torch.bool, device=row.device)
+        presence.scatter_(1, toks, pos.unsqueeze(0) < pl)
+        bits = (presence.view(num_tokens, words, 32).to(torch.int32)
+                << torch.arange(32, dtype=torch.int32, device=row.device)
+                ).sum(-1).to(torch.int32)
+        prompt_bin_mask.index_copy_(0, req, bits)
+        out_idx = req.unsqueeze(1) * vocab_size + toks
+        out_sel = (pos.unsqueeze(0) >= pl) & (pos.unsqueeze(0) < fl)
+        output_bin_counts.view(-1).index_add_(
+            0, out_idx[out_sel],
+            torch.ones(int(out_sel.sum()), dtype=torch.int32,
+                       device=row.device))
+        return
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(max_prefill_len, BLOCK_SIZE)
     _bincount_kernel[(num_tokens, num_blocks)](

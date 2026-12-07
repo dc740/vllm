@@ -8,7 +8,9 @@ import math
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -828,6 +830,136 @@ def _fwd_kernel_alibi(
     return
 
 
+def _torch_sdpa_prefill_supported(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_cache_dtype: str,
+    alibi_slopes: torch.Tensor | None,
+    sliding_window: int,
+    fp8_out_scale: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    interleaved_v_pack_factor: int,
+    causal: bool,
+) -> bool:
+    return (
+        current_platform.is_cuda()
+        and not current_platform.has_device_capability(70)
+        and not envs.VLLM_PASCAL_FORCE_TRITON_PREFILL
+        and causal
+        and q.dtype == torch.float16
+        and k.dtype == torch.float16
+        and v.dtype == torch.float16
+        and k_cache.dtype == torch.float16
+        and v_cache.dtype == torch.float16
+        and kv_cache_dtype in ("auto", "float16")
+        and alibi_slopes is None
+        and sliding_window == 0
+        and fp8_out_scale is None
+        and sinks is None
+        and interleaved_v_pack_factor == 0
+    )
+
+
+def _gather_paged_kv_context(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    b_loc: torch.Tensor,
+    seq_idx: int,
+    ctx_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather context K/V as [kv_heads, ctx_len, head_size]."""
+    physical_block_size = v_cache.shape[3]
+    num_kv_heads = k_cache.shape[1]
+    head_size = v_cache.shape[2]
+    num_blocks = (ctx_len + physical_block_size - 1) // physical_block_size
+    blocks = b_loc[seq_idx, :num_blocks].to(torch.int64)
+
+    k_blocks = k_cache[blocks]
+    k_ctx = (
+        k_blocks.permute(1, 0, 3, 2, 4)
+        .contiguous()
+        .view(num_kv_heads, num_blocks * physical_block_size, head_size)
+    )
+    v_blocks = v_cache[blocks]
+    v_ctx = (
+        v_blocks.permute(1, 0, 3, 2)
+        .contiguous()
+        .view(num_kv_heads, num_blocks * physical_block_size, head_size)
+    )
+    return k_ctx[:, :ctx_len], v_ctx[:, :ctx_len]
+
+
+def _context_attention_torch_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    b_loc: torch.Tensor,
+    b_start_loc: torch.Tensor,
+    b_seq_len: torch.Tensor,
+    sm_scale: float,
+    skip_decode: bool,
+) -> None:
+    num_heads = q.shape[1]
+    num_kv_heads = k.shape[1]
+    head_size = q.shape[2]
+    starts = b_start_loc.cpu().tolist()
+    seq_lens = b_seq_len.cpu().tolist()
+
+    for seq_idx, seq_len in enumerate(seq_lens):
+        seq_len = int(seq_len)
+        q_start = int(starts[seq_idx])
+        q_end = int(starts[seq_idx + 1])
+        q_len = q_end - q_start
+        if q_len == 0 or (skip_decode and q_len == 1):
+            continue
+        ctx_len = seq_len - q_len
+        if ctx_len < 0:
+            raise ValueError(
+                f"sequence length {seq_len} is smaller than query length {q_len}"
+            )
+
+        q_attn = q[q_start:q_end].transpose(0, 1).reshape(
+            1, num_heads, q_len, head_size
+        )
+        k_cur = k[q_start:q_end].transpose(0, 1)
+        v_cur = v[q_start:q_end].transpose(0, 1)
+        if ctx_len > 0:
+            k_ctx, v_ctx = _gather_paged_kv_context(
+                k_cache, v_cache, b_loc, seq_idx, ctx_len
+            )
+            k_attn = torch.cat((k_ctx, k_cur), dim=1).unsqueeze(0)
+            v_attn = torch.cat((v_ctx, v_cur), dim=1).unsqueeze(0)
+
+            kv_positions = torch.arange(seq_len, device=q.device)
+            q_positions = ctx_len + torch.arange(q_len, device=q.device)
+            attn_mask = (kv_positions[None, :] <= q_positions[:, None]).view(
+                1, 1, q_len, seq_len
+            )
+            is_causal = False
+        else:
+            k_attn = k_cur.contiguous().unsqueeze(0)
+            v_attn = v_cur.contiguous().unsqueeze(0)
+            attn_mask = None
+            is_causal = True
+
+        attn_out = F.scaled_dot_product_attention(
+            q_attn,
+            k_attn,
+            v_attn,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            scale=sm_scale,
+            enable_gqa=num_heads != num_kv_heads,
+        )
+        o[q_start:q_end].copy_(attn_out.squeeze(0).permute(1, 0, 2))
+
+
 @torch.inference_mode()
 def context_attention_fwd(
     q,
@@ -937,6 +1069,35 @@ def context_attention_fwd(
     else:
         processed_b_loc = b_loc.to(torch.int32)
 
+    if not kv_from_cache and _torch_sdpa_prefill_supported(
+        q,
+        k,
+        v,
+        k_cache,
+        v_cache,
+        kv_cache_dtype,
+        alibi_slopes,
+        sliding_window,
+        fp8_out_scale,
+        sinks,
+        interleaved_v_pack_factor,
+        causal,
+    ):
+        _context_attention_torch_sdpa(
+            q,
+            k,
+            v,
+            o,
+            k_cache,
+            v_cache,
+            processed_b_loc,
+            b_start_loc,
+            b_seq_len,
+            sm_scale,
+            skip_decode,
+        )
+        return
+
     if alibi_slopes is not None:
         assert causal, "Non-causal prefix attention is not supported with alibi"
         assert sinks is None, "Sinks arg is not supported with alibi"
@@ -1011,13 +1172,19 @@ def context_attention_fwd(
     BLOCK_N = 64
     TRITON_BLOCK_SIZE = 32
     num_unroll_cache = 4
+    num_warps = 4
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_rdna
 
         if on_rdna():
             BLOCK_M, BLOCK_N, TRITON_BLOCK_SIZE, num_unroll_cache = 64, 32, 16, 1
+    elif current_platform.is_cuda() and not current_platform.has_device_capability(70):
+        # Pascal caps shared memory at 48KiB. Cache-loop unrolling and fewer
+        # warps spill badly on sm61 even when the tile fits.
+        BLOCK_M, BLOCK_N, TRITON_BLOCK_SIZE = 32, 16, 16
+        num_unroll_cache = 1
+        num_warps = 8
 
-    num_unroll_cache = 4
     # Unroll 4 spills above head size 128 on gfx942; it only repays that past 2 GiB.
     if sliding_window > 0 and Lk_padded > 128 and current_platform.is_rocm():
         from vllm.platforms.rocm import get_cdna_version
@@ -1080,7 +1247,7 @@ def context_attention_fwd(
         BLOCK_N=BLOCK_N,
         num_unroll_cache=num_unroll_cache,
         num_unroll_request=1,
-        num_warps=4,
+        num_warps=num_warps,
         num_stages=1,
         USE_SINKS=sinks is not None,
         INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
