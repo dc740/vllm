@@ -1,3 +1,54 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-moe-int8`
+
+**Purpose.** Routed-expert int8 quantization and decode-specific MoE GEMV line for
+Qwen4. It is the first production-line branch after the correctness scaffold, and
+it records both the enabling work and several expensive negative results.
+
+**Lineage position.** `qwen4-port` → **this branch** → `qwen4-decode-opt` →
+`qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` →
+`qwen4-pp3-production`.
+
+## What this branch changes
+
+- Extends `w8a16_pascal` to routed experts with on-load symmetric int8 weights,
+  fp32 group scales, an `experts_only` mode, and optional GPU-resident experts.
+- Adds a decode-grouped Pascal int8 MoE GEMV using the canonical uint8(q+128)
+  WNA16 layout without `tl.dot` row-padding waste.
+- Removes the redundant dequantized fp16 copy for group64 linears when every
+  runtime path reads the int8 representation.
+- Fixes UVA/model-loader ownership so device-resident replacement tensors are not
+  silently copied back into host-mapped storage.
+
+## Negative results documented by this line
+
+- The first int8 implementation used the Triton WNA16 backend and was a clear
+  regression, not a win: batch-1 decode measured 0.887 tok/s versus 2.742 tok/s
+  fp16 (0.323x), and batch-8 aggregate measured 1.918 versus 4.381 tok/s. The
+  cause was structural: fp32 dequant arithmetic plus a 16-row `tl.dot` tile paid
+  even for one real row.
+- The custom decode GEMV fixed correctness and kernel-local streaming but, over
+  UVA, initially produced only about 1.02x fp16 end-to-end at batch 1. That honest
+  result exposed the remaining host/pipeline bottleneck instead of declaring a
+  false victory.
+- Expert caching was evaluated and closed as a primary optimization. Real batch-8
+  routing touched about 197.8 of 256 experts per layer over 64 tokens; simple LRU
+  hit 0% at practical small budgets, and even clairvoyant replacement could not
+  beat the guaranteed byte reduction of int8 at those budgets. Static quantized
+  resident experts are the robust design here.
+
+## Limitations
+
+- No Pascal QSA sparse-attention integration, fp16 skinny GEMV, MoE prefill dp4a
+  kernel, or pipeline-parallel production fix yet.
+- Pre-quantized checkpoint loading still does not cover 3D routed-expert tensors;
+  expert quantization is on-load in this line.
+- CUDA-graph execution is not the contribution of this branch. It becomes central
+  later because the int8 Qwen4 workload is host-dispatch-bound, unlike the older
+  GPU-saturated dense fp16 measurement.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
