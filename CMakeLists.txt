@@ -71,7 +71,7 @@ endif()
 # requirements.txt files and should be kept consistent.  The ROCm torch
 # versions are derived from docker/Dockerfile.rocm
 #
-set(TORCH_SUPPORTED_VERSION_CUDA "2.14.0")
+set(TORCH_SUPPORTED_VERSION_CUDA "2.15.0")
 set(TORCH_SUPPORTED_VERSION_ROCM "2.14.0")
 # TORCH_NIGHTLY=1 builds run against unpinned nightly wheels, so the supported-
 # version check would always warn. Only treat it as a nightly build when the
@@ -129,7 +129,10 @@ elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
   set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
 elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
+  # CUDA 12.x still supports Pascal; CUDA 13 removed it. Keep the pre-Turing
+  # entries here so an explicit TORCH_CUDA_ARCH_LIST=6.1 build is not filtered
+  # down to an empty target list.
+  set(CUDA_SUPPORTED_ARCHS "6.0;6.1;6.2;7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
 else()
   set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0")
 endif()
@@ -240,6 +243,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "supported: ${CUDA_SUPPORTED_ARCHS}. "
       "Set TORCH_CUDA_ARCH_LIST for your GPU (e.g. 12.0).")
   endif()
+  cuda_archs_loose_intersection(CUDA_PASCAL_ARCHS "6.0;6.1;6.2" "${CUDA_ARCHS}")
 else()
   #
   # For other GPU targets override the GPU architectures detected by cmake/torch
@@ -529,10 +533,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
-    list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
-      "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
-      "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
+    # Direct DCP uses sm70 acquire/release and multimem synchronization.
+    # It is only needed for decode context parallel across ranks; do not emit
+    # those ops in a Pascal single-node fallback build.
+    if(NOT CUDA_PASCAL_ARCHS)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
+        "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
+        "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
+    endif()
 
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
@@ -873,7 +882,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
   # DeepGEMM's headers, so DeepGEMM is fetched here.
-  include(cmake/external_projects/deepgemm.cmake)
+  if(NOT CUDA_PASCAL_ARCHS)
+    include(cmake/external_projects/deepgemm.cmake)
+  endif()
   optional_cuda_sources(fused_mqa_topk
     ARCHS 12.9: 10.0f
     SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
@@ -1160,6 +1171,39 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 endif()
 
+# Legacy paged-attention decode kernels and the W8A16 decode linear kernel,
+# retained for pre-Volta NVIDIA GPUs.
+# Unlike the stable-ABI extensions this module uses normal torch C++ types, so
+# it is intentionally a Pascal-only CUDA target.
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  cuda_archs_loose_intersection(CUDA_PASCAL_ONLY_ARCHS "6.0;6.1;6.2" "${CUDA_ARCHS}")
+  if(CUDA_PASCAL_ONLY_ARCHS)
+    message(STATUS "Enabling Pascal paged-attention extension for archs: ${CUDA_PASCAL_ONLY_ARCHS}")
+    set(VLLM_PASCAL_EXT_SRC
+      "csrc/attention/paged_attention_v1.cu"
+      "csrc/attention/paged_attention_v2.cu"
+      "csrc/pascal/w8a16_gemm.cu"
+      "csrc/pascal/w8a16_moe_gemv.cu"
+      "csrc/pascal/w8a8_prefill_gemm.cu"
+      "csrc/pascal/w8a8_moe_prefill_gemm.cu"
+      "csrc/pascal/fp16_gemv.cu"
+      "csrc/pascal/gdn_decode.cu"
+      "csrc/pascal/qsa_sparse_attention.cu")
+    set_gencode_flags_for_srcs(
+      SRCS "${VLLM_PASCAL_EXT_SRC}"
+      CUDA_ARCHS "${CUDA_ARCHS}")
+    define_extension_target(
+      _pascal_C
+      DESTINATION vllm
+      LANGUAGE CUDA
+      SOURCES
+        csrc/pascal/torch_bindings.cpp
+        ${VLLM_PASCAL_EXT_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${VLLM_GPU_ARCHES})
+  endif()
+endif()
+
 if(VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _rocm_C extension
@@ -1425,6 +1469,7 @@ endif()
 # DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
 # provides only from GCC 13 onward.
 if (VLLM_GPU_LANG STREQUAL "CUDA"
+    AND NOT CUDA_PASCAL_ARCHS
     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
     AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
   message(FATAL_ERROR
@@ -1436,12 +1481,28 @@ endif()
 
 # For CUDA we also build and ship some external projects.
 if (VLLM_GPU_LANG STREQUAL "CUDA")
-    include(cmake/external_projects/deepselect.cmake)
-    include(cmake/external_projects/fmha_sm100.cmake)
-    include(cmake/external_projects/flashmla.cmake)
-    include(cmake/external_projects/flashkda.cmake)
-    include(cmake/external_projects/tml_fa4.cmake)
+    if (CUDA_PASCAL_ARCHS)
+        message(STATUS
+            "Pascal CUDA architectures detected (${CUDA_PASCAL_ARCHS}); "
+            "skipping flash-attention, FlashMLA/FlashKDA, DeepGEMM/DeepSelect, "
+            "and sm100/FA4 Python-kernel external projects. These projects have "
+            "no sm61 implementation; Pascal uses the restored CUDA paged-attention "
+            "and torch/Triton fallback paths instead.")
+        foreach(_pascal_empty_target
+                _vllm_fa2_C _vllm_fa3_C _vllm_fa4_cutedsl_C
+                _flashmla_C _flashmla_extension_C _deepselect_C
+                _flashkda_C _deep_gemm_C fmha_sm100 tml_fa4)
+            add_custom_target(${_pascal_empty_target})
+            install(CODE "" COMPONENT ${_pascal_empty_target})
+        endforeach()
+    else()
+        include(cmake/external_projects/deepselect.cmake)
+        include(cmake/external_projects/fmha_sm100.cmake)
+        include(cmake/external_projects/flashmla.cmake)
+        include(cmake/external_projects/flashkda.cmake)
+        include(cmake/external_projects/tml_fa4.cmake)
 
-    # vllm-flash-attn should be last as it overwrites some CMake functions
-    include(cmake/external_projects/vllm_flash_attn.cmake)
+        # vllm-flash-attn should be last as it overwrites some CMake functions
+        include(cmake/external_projects/vllm_flash_attn.cmake)
+    endif()
 endif ()

@@ -26,9 +26,16 @@ DEVINL uint2 f32_to_bf16x4(float4 f) {
 }
 
 DEVINL float tanh_approx(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 750)
+  // PTX tanh.approx requires sm75. Keep the fused GDN kernel available on
+  // Pascal with the slower correctly-rounded libdevice tanh instead of
+  // dropping the whole prefill path.
+  return tanhf(x);
+#else
   float y;
   asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#endif
 }
 
 // bf16x2 pair -> fp32 pair without CVT: low element shifts up, high is masked.

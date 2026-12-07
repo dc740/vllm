@@ -13,6 +13,21 @@
 
 #define DIVIDE(x, size) (((x) + (size) - 1) / (size))
 
+// Scalar half atomicAdd requires sm70. Pascal has the half2 atomic instead;
+// use the aligned half2 lane containing the scalar element on sm60/sm61.
+__device__ __forceinline__ void atomicAddHalfScalar(half* address, half value) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(address);
+  half2* aligned = reinterpret_cast<half2*>(raw & ~static_cast<uintptr_t>(3));
+  const half zero = __float2half_rn(0.0f);
+  const half2 delta = (raw & 2) ? __halves2half2(zero, value)
+                                : __halves2half2(value, zero);
+  atomicAdd(aligned, delta);
+#else
+  atomicAdd(address, value);
+#endif
+}
+
 template <typename scalar_t, int bit, int GROUPS>
 __global__ void moe_wna16_gemm_kernel(
     const scalar_t* __restrict__ input, scalar_t* __restrict__ output,
@@ -216,8 +231,13 @@ __global__ void moe_wna16_gemm_kernel(
       if (mul_topk_weight) {
         res[m] *= topk_weights[token_index];
       }
-      atomicAdd(&output[token_index * size_n + offset_n],
-                Dtype::float2num(res[m]));
+      if constexpr (std::is_same<scalar_t, half>::value) {
+        atomicAddHalfScalar(&output[token_index * size_n + offset_n],
+                            Dtype::float2num(res[m]));
+      } else {
+        atomicAdd(&output[token_index * size_n + offset_n],
+                  Dtype::float2num(res[m]));
+      }
     }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
