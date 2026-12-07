@@ -5,6 +5,14 @@
 the recommended entry point for the fork unless you are bisecting the development
 history or working on the earlier dense/hybrid Qwen3.5 line.
 
+**Tracked base.** The merge-base with upstream `main` is `6b013f57739f`
+(December 1, 2026). Unlike the release-pinned branches in the
+PyTorch/FBGEMM/NCCL dependency stack, this repository is an
+upstream-main-tracking fork: a rebase of this production line onto current
+upstream `main` is in progress. GitHub's ahead/behind badge here therefore
+represents real upstream-main drift that the rebase line is meant to close,
+not the expected frozen-release divergence in that dependency stack.
+
 **Validated topology.** Three Tesla P40 GPUs (Pascal, sm61), pipeline-parallel 3,
 tensor-parallel 1, fp16 activations/KV, text-only mode, CUDA graphs enabled, group64
 `w8a16_pascal` dense quantization, int8 routed experts resident on GPU, maximum
