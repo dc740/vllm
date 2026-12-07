@@ -1,3 +1,46 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `pascal-sm61`
+
+**Purpose.** Base enablement for pre-Volta NVIDIA GPUs. This is the root of the
+fork's Pascal work: it makes a current vLLM tree build and run on Pascal, but it
+is not the quantized or Qwen4 production branch.
+
+**Lineage position.** Root of the production line: `pascal-sm61` → `w8a16-linear-prototype` → `w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production` → `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`.
+`pascal-manual-cudagraph` and `pascal-gdn-integration` are measurement/feature
+side branches off this base.
+
+Validated build/target context for this fork is CUDA 12.9, torch 2.15, and Tesla P40 (Pascal, sm61) hardware. Pascal targets must be requested explicitly (for example `TORCH_CUDA_ARCH_LIST=6.1`); CUDA 13 removed Pascal support.
+
+## What this branch changes
+
+- Keeps sm60/sm61/sm62 in the CUDA arch list, updates the validated CUDA/torch
+  build metadata, and skips flash-attention, FlashInfer, DeepGEMM, and other
+  external kernel projects that have no Pascal implementation.
+- Builds the Pascal-only `_pascal_C` extension and restores the legacy v1/v2
+  CUDA paged-attention kernels behind the `CUDA_PAGED_ATTN` attention backend.
+- Adds portable fallbacks where upstream assumes newer NVIDIA architectures:
+  flash-attention/FlashInfer import guards, sampler/penalty fallbacks, and
+  guarded Triton eviction hints.
+- Fixes Pascal instruction-set gaps in existing kernels, including the GDN
+  prefill `tanh` path and scalar fp16 atomics in the MoE WNA16 kernel.
+- Uses torch SDPA for covered fp16 causal prefill shapes and a Pascal-tuned
+  Triton configuration for the remaining prefill path.
+- Adds virtual kernel-block splitting for hybrid-model pages. This is the base
+  fix behind the measured 6.7x decode improvement at 32k context on
+  Qwen3.5-class hybrid geometry.
+
+## Limitations
+
+- This is an enablement branch, not a performance endpoint. It has no W8A16 or
+  W8A8 quantization, no CUDA GDN recurrence, no QSA sparse-attention port, and
+  no Qwen4 MoE production support.
+- The Pascal serving path is fp16-oriented. BF16/FP8 kernel acceleration available
+  on newer GPUs is not a Pascal fallback.
+- Use later branches for real serving numbers; this branch is the foundation they
+  inherit.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
