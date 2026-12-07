@@ -683,7 +683,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 2)
     int32_t* row_output = params.output + row_idx * params.top_k;
     const InT* row_input = params.input + row_idx * params.stride;
 
-    if (seq_len <= RADIX_THRESHOLD) {
+    // Low-shared-memory devices use one CTA per row: the multi-CTA radix
+    // path is not coherent there. The medium path has no length-dependent
+    // shared-memory footprint, so it remains correct for long rows.
+    if (seq_len <= RADIX_THRESHOLD || ctas_per_group == 1) {
       if (cta_in_group == 0) {
         if (seq_len <= static_cast<uint32_t>(TopK)) {
           // Trivial case: seq_len <= TopK
