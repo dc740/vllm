@@ -1,3 +1,51 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-port`
+
+**Purpose.** Initial correctness scaffold for Qwen4-35B-A3B on Pascal. This branch
+makes the real `qwen4_moe` checkpoint architecture load and generate correctly;
+it is deliberately not a performance branch.
+
+**Lineage position.** `pascal-production` → **this branch**. From here the line
+splits into the early QSA side branch `qwen4-moe-decode-speed` and the production
+MoE line `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` →
+`qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`.
+
+## What this branch changes
+
+- Registers `Qwen4MoeForConditionalGeneration` through the existing Qwen4Exp
+  implementation and adapts `model_type=qwen4_moe` configuration objects.
+- Registers the Qwen4 tokenizer/chat rendering mode needed by the serving stack.
+- Makes HyperConnection parameter dtype follow the selected model dtype instead
+  of assuming bf16.
+- Skips indexer weights only in the derived dense-attention scaffold, where QSA
+  is absent by construction.
+- Fixes mixed-device UVA offload when a module's first parameter is already
+  CPU-resident, allowing routed experts to be host/offload staged correctly.
+
+## Validation and performance context
+
+The initial real-model gate was correctness-first: finite logprobs, deterministic
+batch behavior, correct capitals/arithmetic continuations, and exact greedy text
+parity with the independent llama.cpp reference on the validation prompts. The
+UVA/PCIe-bound scaffold generated at about **2.7 tok/s** in the offline real-model
+probe. That low number is the honest starting point of the Qwen4 performance
+journey, not a regression introduced later.
+
+## Limitations
+
+- Dense scaffold only: QSA indexer/sparse attention is not enabled here, so it is
+  a correctness reference at short context rather than production Qwen4 semantics
+  beyond the sparse budget.
+- No int8 routed-expert path, no Pascal fp16 skinny GEMV, no MoE prefill kernel,
+  no production CUDA-graph validation, and no pipeline-parallel production topology.
+- fp8/NVFP4 and the upstream Blackwell/Hopper QSA kernels are unavailable on
+  Pascal; fp16 is the useful execution format.
+- The checkpoint's native context is much larger than what this scaffold can
+  serve usefully. Context capacity is addressed later by memory and kernel work,
+  not by RoPE extension tricks.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
