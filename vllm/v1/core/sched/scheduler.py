@@ -3407,12 +3407,21 @@ class Scheduler(SchedulerInterface):
         if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
             return 0
         threshold = scheduler_config.long_prefill_token_threshold
-        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
-            return threshold
-        # Floor the cap at a fair share of the input budget so it never
-        # cuts a request below max_num_batched_tokens / num requests.
-        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
-        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
+        if threshold > 0 and self.adaptive_long_prefill_threshold:
+            # Floor the cap at a fair share of the input budget so it never
+            # cuts a request below max_num_batched_tokens / num requests.
+            max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+            threshold = max(threshold, max_num_batched_tokens // num_eligible_reqs)
+        decode_active_threshold = scheduler_config.decode_active_prefill_token_threshold
+        if decode_active_threshold > 0 and any(
+            not r.is_prefill_chunk for r in self.running
+        ):
+            threshold = (
+                min(threshold, decode_active_threshold)
+                if threshold > 0
+                else decode_active_threshold
+            )
+        return threshold
 
     def collect_dp_state(self) -> Sequence[float] | None:
         return None if self.prefill_hold is None else self.prefill_hold.local_row()

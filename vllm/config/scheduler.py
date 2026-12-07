@@ -109,6 +109,12 @@ class SchedulerConfig:
     The cap is not applied when the request is the only one in the batch,
     since there is no other request for it to starve."""
 
+    decode_active_prefill_token_threshold: int = Field(default=0, ge=0)
+    """For chunked prefill, cap prefill chunks to this many tokens while a
+    running request is decoding. 0 disables the cap (default). Unlike
+    max_num_batched_tokens, this leaves single-request prefill untouched;
+    smaller chunks are used only under decode/prefill concurrency."""
+
     long_prefill_token_threshold_adaptive: bool = Field(default=False)
     """Floor the effective long prefill token threshold at a fair share of
     the token budget: max_num_batched_tokens divided by the number of
@@ -373,6 +379,7 @@ class SchedulerConfig:
             "max_num_active_seqs",
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
+            "decode_active_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
@@ -473,6 +480,13 @@ class SchedulerConfig:
             raise ValueError(
                 "long_prefill_token_threshold "
                 f"({self.long_prefill_token_threshold}) cannot be greater "
+                f"than the max_model_len ({max_model_len})."
+            )
+
+        if self.decode_active_prefill_token_threshold > max_model_len:
+            raise ValueError(
+                "decode_active_prefill_token_threshold "
+                f"({self.decode_active_prefill_token_threshold}) cannot be greater "
                 f"than the max_model_len ({max_model_len})."
             )
 

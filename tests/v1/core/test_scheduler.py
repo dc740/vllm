@@ -2218,6 +2218,40 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+def test_decode_active_prefill_threshold_inactive_during_cold_prefills():
+    """The decode-active cap does not split concurrent cold prefills."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        decode_active_prefill_token_threshold=400,
+    )
+    requests = create_requests(num_requests=2, num_tokens=2000)
+    for request in requests:
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[requests[0].request_id] == 1024
+
+
+def test_decode_active_prefill_threshold_applies_with_decode():
+    """The decode-active cap splits prefill once another request can decode."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        decode_active_prefill_token_threshold=400,
+    )
+    decode_req = create_requests(num_requests=1, num_tokens=10, req_ids=["decode"])[0]
+    scheduler.add_request(decode_req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[decode_req.request_id] == 10
+    assert not decode_req.is_prefill_chunk
+
+    prefill_req = create_requests(num_requests=1, num_tokens=2000, req_ids=["prefill"])[
+        0
+    ]
+    scheduler.add_request(prefill_req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[prefill_req.request_id] == 400
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()
