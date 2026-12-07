@@ -1,14 +1,20 @@
 <!-- vllm-pascal-fork-branch-doc:start -->
-# Pascal vLLM fork — branch `qwen4-pp3-production`
+# Pascal vLLM fork — branch `qwen4-pp3-production-r1`
 
-**Purpose.** Final validated Qwen4-35B-A3B production branch for Pascal. This is
-the recommended entry point for the fork unless you are bisecting the development
+**Purpose.** Rebased Qwen4-35B-A3B production lineage for Pascal. This is the
+recommended entry point for the fork unless you are bisecting the development
 history or working on the earlier dense/hybrid Qwen3.5 line.
 
-**Validated topology.** Three Tesla P40 GPUs (Pascal, sm61), pipeline-parallel 3,
-tensor-parallel 1, fp16 activations/KV, text-only mode, CUDA graphs enabled, group64
-`w8a16_pascal` dense quantization, int8 routed experts resident on GPU, maximum
-model length 262144, three concurrent full-length sequence slots. Prefix caching
+**Validation status.** The performance and capacity measurements below are the
+pre-rebase production baseline. This rebased branch has passed the Pascal wheel
+build, direct kernel checks, tiny-model serving, and PP3 CUDA-graph smoke tests;
+the full 262k production service validation has not yet been rerun.
+
+**Validated production topology.** Three Tesla P40 GPUs (Pascal, sm61),
+pipeline-parallel 3, tensor-parallel 1, fp16 activations/KV, text-only mode,
+CUDA graphs enabled, group64 `w8a16_pascal` dense quantization, int8 routed
+experts resident on GPU, maximum model length 262144, three concurrent
+full-length sequence slots. Prefix caching
 is disabled in the validated configuration.
 
 Validated build/target context for this fork is CUDA 12.9, torch 2.15, and Tesla P40 (Pascal, sm61) hardware. Pascal targets must be requested explicitly (for example `TORCH_CUDA_ARCH_LIST=6.1`); CUDA 13 removed Pascal support.
