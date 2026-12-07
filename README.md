@@ -1,3 +1,50 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `pascal-manual-cudagraph`
+
+**Purpose.** Documentation-only negative result for manual CUDA-graph capture on
+the early dense fp16 Pascal serving path. Keep it as evidence; do not use it as a
+production base.
+
+**Lineage position.** Measurement side branch off the first `pascal-sm61` commit.
+It does not contain the later hybrid decode, quantization, GDN, or Qwen4 work.
+The production line is: `pascal-sm61` → `w8a16-linear-prototype` → `w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production` → `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`.
+
+## Measurement and verdict
+
+The captured question was whether manual CUDA graphs were worth implementing for
+fp16 decode on a Tesla P40 (Pascal, sm61) with `CUDA_PAGED_ATTN`. CUPTI activity
+measurement on Qwen3-4B-Instruct-2507 showed that the GPU was already busy almost
+all of each decode step:
+
+| decode batch | wall ms/step | kernel busy ms/step | residual outside kernels |
+|---:|---:|---:|---:|
+| 1 | 33.62 | 33.38 | 0.244 ms (0.73%) |
+| 2 | 115.72 | 115.41 | 0.309 ms (0.27%) |
+| 4 | 117.39 | 117.03 | 0.364 ms (0.31%) |
+| 8 | 119.16 | 118.83 | 0.327 ms (0.27%) |
+
+Even if every residual microsecond were removable, the upper bound was far below
+5%, and a model-forward graph cannot remove scheduler or sampler work. The useful
+conclusion was negative: for that GPU-saturated dense fp16 workload, optimize
+weight traffic and skinny GEMMs instead of building custom graph machinery.
+
+## Scope caveat
+
+This result is often misread. It applies to the measured dense fp16 eager path,
+where cuBLAS GEMM/GEMV time saturated the device. The later int8 Qwen4 hybrid was
+found to be host-dispatch-bound rather than GPU-saturated, so vLLM CUDA-graph
+capture became a large win there. Both facts are true because the workloads differ.
+
+## Limitations
+
+- Contains the measurement document, not a production graph runner.
+- Does not include the later Pascal prefill/decode improvements or any quantized
+  production stack.
+- The measurement is specific to Tesla P40 (Pascal, sm61), eager execution, short
+  prompts, and the dense fp16 model shape measured.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
