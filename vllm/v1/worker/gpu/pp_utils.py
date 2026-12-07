@@ -23,7 +23,7 @@ PP_POSITIONS_KEY = "pp_positions"
 
 @dataclass(slots=True)
 class PendingRecv:
-    """Per-step slot data for a deferred postprocess on the main stream."""
+    """Per-step slot data for a deferred postprocess on the execution stream."""
 
     event: torch.cuda.Event
 
@@ -59,7 +59,7 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
 
 class PPHandler:
     """Runs the PP sampled-token broadcast/recv on a side stream so the
-    default stream isn't gated by the matching peer call. Step T's recv is
+    execution stream isn't gated by the matching peer call. Step T's recv is
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
     The broadcasts (`broadcast_specs`) use the PP transport when it carries
@@ -76,7 +76,6 @@ class PPHandler:
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
-        self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
@@ -332,6 +331,10 @@ class PPHandler:
         if slot is None:
             return None
 
+        # Keep tensor lifetime ordered even if every request is excluded below.
+        exec_stream = torch.cuda.current_stream(self.device)
+        exec_stream.wait_event(slot.event)
+
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
         freed = self.req_idx_gen_np[slot.idx_mapping_np] != slot.gen_at_receive_np
@@ -345,7 +348,14 @@ class PPHandler:
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
-        self.main_stream.wait_event(slot.event)
+        # These were allocated on broadcast stream but are about to be used on
+        # the execution stream.
+        slot.sampled_tokens.record_stream(exec_stream)
+        slot.num_sampled.record_stream(exec_stream)
+        idx_mapping.record_stream(exec_stream)
+        if slot.draft_tokens is not None:
+            slot.draft_tokens.record_stream(exec_stream)
+
         return dict(
             sampled_tokens=slot.sampled_tokens,
             num_sampled=slot.num_sampled,
@@ -358,8 +368,9 @@ class PPHandler:
         """Broadcast draft proposals so non-last ranks can embed real token ids."""
         assert self.is_last_rank
         if self.sampled_tokens_broadcast:
+            exec_stream = torch.cuda.current_stream(self.device)
             with torch.cuda.stream(self.broadcast_stream):
-                self.broadcast_stream.wait_stream(self.main_stream)
+                self.broadcast_stream.wait_stream(exec_stream)
                 self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
 
@@ -378,8 +389,9 @@ class PPHandler:
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         num_reqs = input_batch.num_reqs
+        exec_stream = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
+            self.broadcast_stream.wait_stream(exec_stream)
             received = self.broadcasts["sampled"].recv(
                 {
                     "tokens": (num_reqs, self._sample_len(input_batch)),
@@ -394,12 +406,6 @@ class PPHandler:
                 )["drafts"]
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
-            # Must record_stream since these were allocated on broadcast stream but
-            # later used on the main stream.
-            sampled_tokens.record_stream(self.main_stream)
-            combined.record_stream(self.main_stream)
-            if draft_tokens is not None:
-                draft_tokens.record_stream(self.main_stream)
         self.queue[-1] = PendingRecv(
             event,
             sampled_tokens,
@@ -429,11 +435,12 @@ class PPHandler:
         assert sampled_token_ids.dtype == torch.int64
         self.sampled_tokens_broadcast = True
 
+        exec_stream = torch.cuda.current_stream(self.device)
         if current_platform.is_xpu():
-            self.main_stream.synchronize()
+            exec_stream.synchronize()
 
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
+            self.broadcast_stream.wait_stream(exec_stream)
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             combined = torch.stack((num_sampled, num_rejected), dim=0)

@@ -137,10 +137,20 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
                     cudaGetErrorString(occ_err));
     if (occupancy < 1) occupancy = 1;
 
+    // Devices without 128 KiB of shared memory cannot use the filtered
+    // fallback. Keep their long rows on the exact single-CTA path instead of
+    // the multi-CTA radix path, whose inter-CTA synchronization is not
+    // coherent there.
+    const bool force_single_cta = max_smem_per_block < 128 * 1024;
+    if (force_single_cta) {
+      ctas_per_group = 1;
+    }
+
     // The cooperative spin-wait barrier only runs when at least one row hits
     // the radix path (seq_len > RADIX_THRESHOLD). Below that, non-CTA-0 CTAs
     // early-exit, so oversubscription can't deadlock and headroom is wasted.
     const bool needs_cooperative =
+        !force_single_cta &&
         static_cast<uint32_t>(max_seq_len) > P::RADIX_THRESHOLD;
 
     const uint32_t hw_resident_cap =
