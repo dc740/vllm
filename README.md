@@ -5,10 +5,12 @@
 recommended entry point for the fork unless you are bisecting the development
 history or working on the earlier dense/hybrid Qwen3.5 line.
 
-**Validation status.** The performance and capacity measurements below are the
-pre-rebase production baseline. This rebased branch has passed the Pascal wheel
-build, direct kernel checks, tiny-model serving, and PP3 CUDA-graph smoke tests;
-the full 262k production service validation has not yet been rerun.
+**Validation status.** Validated in full production shape on 2026-12-07. The
+measurements below are the validated numbers of this rebased branch, not the
+pre-rebase baseline: exact production service boot with all runtime evidence
+checks, fixed-answer correctness byte-exact against the pre-rebase oracle, 6/6
+realistic long-context retrieval, and decode equal or slightly faster than the
+pre-rebase line at every measured resident length.
 
 **Validated production topology.** Three Tesla P40 GPUs (Pascal, sm61),
 pipeline-parallel 3, tensor-parallel 1, fp16 activations/KV, text-only mode,
@@ -43,24 +45,31 @@ measurements are flat:
 
 | resident context tokens | batch-1 decode tok/s |
 |---:|---:|
-| 8k | 41.0 |
-| 32k | 40.7 |
-| 64k | 40.4 |
-| 131k | 40.0 |
-| 262k | 38.9 |
+| 8k | 41.3 |
+| 32k | 40.9 |
+| 64k | 40.5 |
+| 131k | 40.1 |
+| 262k | 39.1 |
 
-Two concurrent decode streams sustain approximately **78 tok/s aggregate** in
-steady-state decode.
+Two concurrent decode streams sustain approximately **61 tok/s aggregate** in
+steady-state decode in the production configuration (256-token prefill chunks);
+the 512-token chunk variant reaches approximately **79 tok/s** at about 60k
+lower KV capacity.
 
 ### Prefill ingestion and TTFT
 
 | prompt/context tokens | ingestion tok/s | example TTFT |
 |---:|---:|---:|
-| 8k-32k | 1534 | 8k in 5.3s |
-| 64k | 1372 | |
-| 131k | 1170 | 132k in 111s |
-| 200k | 1030 | |
-| 262k | 915 | 262k in 286s |
+| 8k | 1472 | 8k in 5.6s |
+| 32k | 1396 | 32k in 23.5s |
+| 64k | 1222 | 64k in 54s |
+| 131k | 1096 | 131k in 120s |
+| 262k | 853 | 262k in 307s |
+
+These are the production-configuration numbers (256-token prefill chunks, which
+favour overlap delivery and KV capacity). The 512-token chunk variant ingests a
+132k prompt at 1163 tok/s (TTFT 114s); most of the difference is chunk count,
+not kernel cost.
 
 Long prompts are batch ingestion jobs, not interactive latency: continuous
 batching shares the pipeline, and a request behind a 100k+ prompt waits for that
@@ -70,7 +79,7 @@ ingestion work.
 
 - Maximum validated context: **262144 tokens**. This is a memory-validated serving
   limit, not a RoPE scaling trick; the model's native context is larger.
-- KV pool: approximately **871k tokens** in the production memory layout.
+- KV pool: approximately **876k tokens** in the production memory layout.
 - Three concurrent full-length 262144-token slots fit.
 - Realistic agent-chat retrieval: **6/6 correct at 64k and 131k** in the validated
   production gate.
@@ -80,7 +89,7 @@ ingestion work.
 - Initial Qwen4 correctness scaffold: about **2.7 tok/s** decode.
 - Final production serve-mode decode: about **43 tok/s** batch 1.
 - Initial production-shaped prefill bottleneck: about **53 tok/s**.
-- Final production ingestion: **915-1534 tok/s**, depending on prompt length.
+- Final production ingestion: **853-1472 tok/s**, depending on prompt length.
 
 Useful comparisons, keeping features and measurement shape distinct:
 
@@ -135,7 +144,7 @@ for serving expectations.
   result above, not perfect arbitrary needle recall.
 - During overlap of a second long prefill, decode delivery for the resident request
   can drop sharply (about 2 tok/s in the PP3 validation note) because prefill and
-  decode share pipeline latency. The approximately 78 tok/s batch-2 figure is for
+  decode share pipeline latency. The batch-2 aggregate figures above are for
   steady-state concurrent decode, not long-prefill overlap.
 - CUDA-graph capture consumes memory that would otherwise be KV cache. The final
   capacity numbers already belong to the validated graph-enabled configuration.
