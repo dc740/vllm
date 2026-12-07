@@ -1,3 +1,47 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `pascal-gdn-integration`
+
+**Purpose.** First serving integration of the Pascal CUDA Gated DeltaNet (GDN)
+decode recurrence. This is the feature branch that replaced the Triton FLA packed
+decode recurrence for Qwen3.5-style hybrid models before the quantization branches
+were merged.
+
+**Lineage position.** Side branch directly after `pascal-sm61`; its two GDN
+commits are later merged into `pascal-production`. The quantization/main line is:
+`pascal-sm61` → `w8a16-linear-prototype` → `w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production` → `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` → `qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` → `qwen4-pp3-production`.
+
+## What this branch changes
+
+- Adds `_pascal_C.pascal_gdn_decode`, a batched continuous-batching CUDA kernel
+  for the square-128 GDN recurrence on pre-sm70 CUDA GPUs.
+- Reads vLLM state-slot ids on device, making the kernel safe for CUDA-graph
+  replay even though the early deployment still ran eager.
+- Keeps the existing `[slot][value_head][V][K]` state layout, so no state
+  conversion is needed at the prefill/decode boundary.
+- Gates dispatch by architecture, geometry, state dtype, parameter dtype, and
+  activation dtype; unsupported rows continue through the Triton implementation.
+- `VLLM_PASCAL_GDN_DECODE=0` remains available as an A/B escape hatch.
+
+## Measured kernel result
+
+Kernel-level fp32-state microbenchmarks on Tesla P40 (Pascal, sm61) measured
+**5.83x versus Triton at batch 1** (8.2 us versus 47.5 us per layer-step). The
+advantage falls to near parity by batch 4 because both implementations reach the
+state-memory bandwidth floor. In the then-eager end-to-end fp16 server the win
+was mostly hidden: the recurrence was only a small fraction of the uncaptured
+step. The branch is nevertheless foundational because the kernel is correct,
+batched, and capture-safe for the later host-bound Qwen4 stack.
+
+## Limitations
+
+- Pure non-speculative decode only. GDN prefill, speculative decode, and decode
+  rows in mixed prefill/decode steps still use the existing Triton paths.
+- Supports the validated square-128 grouped head geometry, fp32/fp16 state, and
+  fp16/bf16 inputs; other shapes fall back.
+- This branch does not include W8A16/W8A8 quantization or MoE expert kernels.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
