@@ -1,3 +1,42 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `w8a16-linear-prototype`
+
+**Purpose.** First validated W8A16 decode quantization prototype for Pascal
+linear layers. It proves that int8 weight streaming is a real decode lever on
+Tesla P40 (Pascal, sm61), but it is not yet memory-efficient or fast at prefill.
+
+**Lineage position.** `pascal-sm61` → **this branch** →
+`w8a16-prequantized-checkpoint` → `prefill-int8-gemm` → `pascal-production`.
+
+## What this branch changes
+
+- Adds the `w8a16_pascal` quantization method for `LinearBase` layers.
+- Quantizes fp16 checkpoint weights on load to symmetric int8 plus fp32 group
+  scales; activations remain fp16.
+- Adds a warp-per-row W8A16 decode kernel compiled for batch sizes 1, 2, 4, and
+  8. Weight bytes are streamed once; arithmetic is dequantize-plus-fp32-accumulate.
+- Keeps a dequantized fp16 weight for batch sizes above 8, so prefill still uses
+  the ordinary fp16 fallback.
+
+## Measured results
+
+- Kernel output matches the fp32 dequantization reference to about 2e-7 relative.
+- The kernel reaches 272-310 GB/s at batch 1-4 on Tesla P40 (Pascal, sm61),
+  approximately 1.7-2x the equivalent fp16 streaming kernel.
+- Qwen3-4B batch-1 decode measures about 48 tok/s versus about 30 tok/s for the
+  unquantized fp16 path (about 1.6x).
+
+## Limitations
+
+- Weight memory is not reduced: the int8 payload, scales, and retained fp16
+  dequantized weight coexist for the prefill fallback.
+- Prefill speed is unchanged because prefill still uses fp16.
+- MoE expert weights are untouched.
+- bf16 is rejected rather than cast, non-default configuration plumbing is thin,
+  and TP > 1 was not validated in this prototype.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
