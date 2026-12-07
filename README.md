@@ -1,3 +1,46 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-decode-opt`
+
+**Purpose.** Decode kernel optimization branch for the unquantized fp16 linear
+pieces that remain in the int8 Qwen4 model: HyperConnection projections, routers,
+and the lm_head.
+
+**Lineage position.** `qwen4-port` → `qwen4-moe-int8` → **this branch** →
+`qwen4-moe-prefill` → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` →
+`qwen4-pp3-production`.
+
+## What this branch changes
+
+- Makes the W8A16 decode GEMM emit fp16 directly when no fp32 bias path is needed,
+  removing a large number of per-step cast dispatches.
+- Adds `fp16_gemv`, a warp-per-row streaming kernel for skinny fp16 decode GEMV
+  shapes on sm61.
+- Dispatches the kernel for contiguous fp16 2-D inputs with batch up to 8 and
+  K divisible by 8; other shapes continue through cuBLAS.
+
+## Measured kernel result
+
+At batch 1 on Tesla P40 (Pascal, sm61), the custom fp16 GEMV reaches **315.9 GB/s
+versus 54.7 GB/s for cuBLAS** on the validated comparison shape. The custom
+kernel is at the practical P40 bandwidth roofline; the cuBLAS number illustrates
+the skinny-GEMM pathology rather than a memory-system limit.
+
+This matters because the remaining fp16 matrix traffic in Qwen4 is large:
+HyperConnection projections, routers, and lm_head together are comparable to or
+larger than the int8 dense/expert streams. Removing their cuBLAS penalty is one
+of the decode steps between the 2.7 tok/s correctness scaffold and the final
+production decode rate.
+
+## Limitations
+
+- This branch does not add the routed MoE prefill kernel or QSA sparse attention.
+- It does not by itself solve host-dispatch overhead. CUDA graphs are a runtime
+  mode validated later for the host-bound int8 Qwen4 workload; the older negative
+  CUDA-graph measurement applied only to saturated dense fp16 eager serving.
+- The fp16 GEMV contract is narrow: fp16, 2-D, contiguous, batch <= 8, K % 8 == 0.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
