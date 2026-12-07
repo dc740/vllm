@@ -369,12 +369,13 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
     # Triton kernel.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
+        "float16",
         "bfloat16",
         "fp8",
         "fp8_e4m3",
@@ -435,9 +436,11 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto", "float16", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"
+        ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -691,13 +694,44 @@ class Qwen4ExpQSAImpl(
             k_scale = layer._k_scale_float
             v_scale = layer._v_scale_float
         if query.dtype != layer.q_dtype or key_cache.dtype not in (
+            torch.float16,
             torch.bfloat16,
             torch.float8_e4m3fn,
             torch.uint8,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+                "Qwen4Exp QSA requires FP16/BF16 Q and K/V, or FP8-e4m3 Q and K/V"
             )
+
+        if query.dtype == torch.float16 and key_cache.dtype == torch.float16:
+            if valid_counts is not None:
+                raise NotImplementedError(
+                    "Pascal QSA does not support HiSparse physical indices"
+                )
+            # The Triton kernels index the gate flat; the Pascal op indexes it
+            # per head. Rows may be strided slices of the packed projection,
+            # but the head/dim extent is contiguous, so this stays a view.
+            gate = output_gate
+            if gate.dim() == 2:
+                gate = gate.view(gate.shape[0], query.shape[1], self.head_size)
+            if positions is None:
+                raise RuntimeError("Pascal QSA requires per-row query positions")
+            ops.pascal_qsa_sparse_attention(
+                output,
+                query,
+                key_cache,
+                value_cache,
+                selected_indices,
+                positions,
+                block_table,
+                token_to_req,
+                gate,
+                compress_ratio=layer.indexer.compress_ratio,
+                chunks=64,
+                q_tile=2,
+                softmax_scale=self.scale,
+            )
+            return
 
         from .ops.qsa import qsa_sparse_paged_attention
 
@@ -740,8 +774,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if model_config.dtype not in (torch.float16, torch.bfloat16):
+            raise NotImplementedError("Qwen4Exp QSA requires FP16 or BF16")
         if cache_config.cache_dtype == "nvfp4":
             architecture = model_config.architecture
             speculative_config = vllm_config.speculative_config
@@ -757,13 +791,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 )
         if cache_config.cache_dtype not in (
             "auto",
+            "float16",
             "bfloat16",
             "fp8",
             "fp8_e4m3",
             "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires an FP16/BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -858,12 +893,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
-        if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
+        if self.kv_cache_torch_dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.uint8,
+        ) or (
             self.kv_cache_torch_dtype == torch.uint8
             and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "Qwen4Exp QSA requires FP16/BF16, FP8-e4m3, or NVFP4 cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -903,7 +942,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.q_dtype = (
             torch.float8_e4m3fn
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            else torch.bfloat16
+            else (
+                torch.float16
+                if self.kv_cache_torch_dtype == torch.float16
+                else torch.bfloat16
+            )
         )
         self.flashinfer_qsa_supported = (
             index_group is None
@@ -924,6 +967,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
+            and self.kv_cache_torch_dtype != torch.float16
             and (
                 self.kv_cache_torch_dtype != torch.uint8
                 or current_platform.has_device_capability(89)

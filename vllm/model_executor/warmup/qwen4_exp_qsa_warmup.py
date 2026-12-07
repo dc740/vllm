@@ -117,13 +117,16 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
 
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
-    attention_profiles = warmup_qsa_sparse_paged_attention(
-        kv_cache,
-        block_table_for(owner.layer_name),
-        num_query_heads=owner.num_heads,
-        block_topk=indexer.block_topk,
-        compress_ratio=indexer.compress_ratio,
-    )
+    if kv_cache.dtype == torch.float16:
+        attention_profiles: tuple[tuple[int | str, ...], ...] = ()
+    else:
+        attention_profiles = warmup_qsa_sparse_paged_attention(
+            kv_cache,
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+        )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
