@@ -1,3 +1,34 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `pp3-stream-fix`
+
+**Purpose.** Pipeline-parallel correctness hardening for the Qwen4 production
+candidate. It is the final stream-synchronization fix before the production tip.
+
+**Lineage position.** `qwen4-moe-prefill-qsa` → **this branch** →
+`qwen4-pp3-production`.
+
+## What this branch changes
+
+The pipeline-parallel sampled-token broadcast/recv path runs on a side stream.
+This branch synchronizes that side stream with the actual execution stream rather
+than assuming the default stream is the execution stream. It also records stream
+use for tensors allocated on the broadcast stream before they are consumed by the
+execution stream.
+
+Without this, pipeline-parallel execution can violate stream ordering or tensor
+lifetime ordering when another stream is current. The failure mode is subtle:
+stale/misordered sampled-token data or premature memory reuse, not a clean crash.
+The fix is required for the CUDA-graph pipeline-parallel Qwen4 topology.
+
+## Limitations
+
+- This branch is still one commit short of production: persistent top-k can use
+  an incoherent multi-CTA path on low-shared-memory Pascal devices for long rows.
+- Use `qwen4-pp3-production` rather than this branch for serving. This branch is
+  useful mainly for bisecting the pipeline-stream fix.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
