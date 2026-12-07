@@ -1,3 +1,48 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `w8a16-prequantized-checkpoint`
+
+**Purpose.** Checkpoint-format step in the W8A16 line. It makes quantized linear
+weights load directly as int8 instead of retaining a full fp16 copy after on-load
+quantization.
+
+**Lineage position.** `pascal-sm61` → `w8a16-linear-prototype` → **this branch** →
+`prefill-int8-gemm` → `pascal-production`.
+
+## What this branch changes
+
+- Defines and validates version-1 pre-quantized `w8a16_pascal` checkpoint
+  metadata: row-major int8 `[N, kpad]`, fp32 group scales, 512-aligned K padding,
+  fp16 activations, symmetric quantization.
+- Loads shard-aware int8/scales directly into fused QKV and merged linear weights
+  without a dequantize/requantize round trip.
+- Avoids registering the original fp16 linear-weight parameter for covered
+  pre-quantized layers.
+- Keeps embeddings and `lm_head` in fp16 because they are outside the covered
+  `LinearBase` set.
+
+## Measured results
+
+- Every int8/scale pair in the validated Qwen3-4B conversion is SHA256-identical
+  to the on-load quantized representation.
+- Greedy generations and prompt/output top-5 logprobs are exactly identical to
+  the on-load quantized validation model.
+- Decode is unchanged within noise: 48.14 tok/s pre-quantized versus 47.98 tok/s
+  on-load in the same harness.
+- Model weight memory after loading drops from 12.7GB to 5.3GB in the validated
+  configuration.
+
+## Limitations
+
+- Prefill is still a fallback: with no retained fp16 matrix, pre-quantized mode
+  lazily dequantizes int8 weights for large batches and is slower than the
+  retained-fp16 fallback. The dp4a prefill kernel arrives in `prefill-int8-gemm`.
+- The checkpoint format covers dense `LinearBase` weights, not routed MoE experts.
+- Row-parallel pre-quantized loading requires each TP input shard to remain
+  512-aligned; broader TP validation is still limited.
+- bf16 activations are rejected rather than converted.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
