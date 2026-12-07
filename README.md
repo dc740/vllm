@@ -1,3 +1,53 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `qwen4-moe-prefill`
+
+**Purpose.** Routed-expert prefill acceleration for int8 Qwen4 MoE on Pascal. It
+replaces the structurally padded Triton WNA16 prefill path with a grouped dp4a
+kernel.
+
+**Lineage position.** `qwen4-port` → `qwen4-moe-int8` → `qwen4-decode-opt` →
+**this branch** → `qwen4-moe-prefill-qsa` → `pp3-stream-fix` →
+`qwen4-pp3-production`.
+
+## What this branch changes
+
+- Adds `w8a8_moe_prefill_gemm`, a grouped dp4a GEMM for routed experts at
+  prefill-sized batches.
+- Quantizes activations once per token per 64-channel group and reuses them across
+  routes; weights remain in the canonical uint8(q+128) layout.
+- Uses route-major output compatible with the existing MoE reduction and applies
+  optional route weights in the epilogue.
+- Uses `moe_align_block_size` with a 16-row block instead of paying a 64-row tile
+  for every partially filled expert.
+- `VLLM_PASCAL_MOE_PREFILL_W8A8=0` restores the fallback for A/B measurement.
+
+## Measured results
+
+Microbenchmark at M=256 on Tesla P40 (Pascal, sm61):
+
+- **92x versus the misconfigured production Triton WNA16 shape**.
+- **2.9x versus the best-tuned Triton WNA16 configuration**.
+
+The fallback was not merely mistuned: at roughly 8 real tokens per expert, the
+64-row padding rule wastes about 8x of the fp32 work. The custom kernel also
+avoids separate fp32 dequant arithmetic by keeping the inner product integer.
+
+Quality validation for expert-activation int8 prefill passed: teacher-forced
+WikiText/code perplexity showed no chunked-significant regression, and the
+autoregressive supplement had zero cases where the quantized path was objectively
+worse, with 6/6 retrieval preserved in that gate.
+
+## Limitations
+
+- Fast path requires fp16 activations, group64 weights, SiLU, no zero points, no
+  activation scales, and the supported uint8 expert layout.
+- Dense scaffold measurements on this branch do not include QSA sparse attention;
+  long-context production semantics arrive next.
+- The branch predates the pipeline-stream and persistent-topk fixes required for
+  the final 3x P40 production topology.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
