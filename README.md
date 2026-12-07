@@ -1,3 +1,55 @@
+<!-- vllm-pascal-fork-branch-doc:start -->
+# Pascal vLLM fork — branch `prefill-int8-gemm`
+
+**Purpose.** Adds the grouped W8A8 dp4a prefill GEMM that removes the fp16 prefill
+fallback for group-64 quantized linear layers. Together with W8A16 decode, one
+checkpoint format now covers both decode-sized and prefill-sized batches.
+
+**Lineage position.** `pascal-sm61` → `w8a16-linear-prototype` →
+`w8a16-prequantized-checkpoint` → **this branch** → `pascal-production`.
+It does not yet contain the separate GDN decode integration; `pascal-production`
+merges the two lines.
+
+## What this branch changes
+
+- Adds `w8a8_prefill_gemm`: a tiled 128x128x64 dp4a kernel for sm61.
+- Dynamically quantizes activations per token per 64-channel group; weights use
+  the same int8 group-64 layout as W8A16 decode.
+- Flushes integer accumulators through fp32 scale products at each 64-channel
+  boundary and writes fp16 output with optional bias.
+- Routes batches up to 8 through W8A16 decode and larger fp16/group64 batches
+  through W8A8 dp4a. Other group sizes and dtypes keep the fp16 fallback.
+
+## Measured results
+
+Kernel-level measurements on Tesla P40 (Pascal, sm61):
+
+- dp4a int8 GEMM: **22-24 TOPS core / 14-16 TOPS production**.
+- cuBLAS fp16 comparison on the same production shapes: **3.7-4.3 TOPS**.
+
+End-to-end Qwen3.5-4B prefill with the shared pre-quantized checkpoint:
+
+| prompt tokens | fp16 prefill tok/s | W8A8 prefill tok/s | speedup |
+|---:|---:|---:|---:|
+| 2k | 663 | 1042 | 1.57x |
+| 8k | 530 | 924 | 1.74x |
+| 32k | 435 | 699 | 1.61x |
+
+The shared checkpoint also keeps the W8A16 decode benefit: 25.6 to 39.0 tok/s at
+8k context in the validated Qwen3.5-4B configuration.
+
+## Limitations
+
+- Requires group_size 64 and fp16 activations for the fast prefill path; other
+  shapes fall back to fp16.
+- The activation quantizer is an extra memory pass and is not fused into RMSNorm.
+- Vision-tower and MTP weight quality were not part of the text-serving gate.
+- bf16 is rejected; TP beyond the validated configuration remains untested.
+- This is still a dense/hybrid Qwen3.5-line branch, not the Qwen4 MoE production
+  branch.
+
+<!-- vllm-pascal-fork-branch-doc:end -->
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
