@@ -810,6 +810,18 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        decode_active_threshold = (
+            self.scheduler_config.decode_active_prefill_token_threshold
+        )
+        if decode_active_threshold > 0 and any(
+            not r.is_prefill_chunk for r in self.running
+        ):
+            long_prefill_token_threshold = (
+                min(long_prefill_token_threshold, decode_active_threshold)
+                if long_prefill_token_threshold > 0
+                else decode_active_threshold
+            )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
