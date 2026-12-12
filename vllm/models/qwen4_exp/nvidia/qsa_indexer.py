@@ -24,6 +24,13 @@ from ..common.qsa_indexer import (
 )
 from .ops.qsa_prepare import qsa_prepare
 
+try:
+    from vllm.vllm_flash_attn.layers.rotary import (
+        apply_rotary_emb as _apply_rotary_emb_flash,
+    )
+except ImportError:
+    _apply_rotary_emb_flash = None
+
 if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
@@ -54,11 +61,27 @@ def apply_qsa_rope(
         )
         return tensor.reshape(shape)
 
-    rotated = rotary_emb.apply_rotary_emb.forward_cuda(
-        tensor[..., :rotary_dim],
-        cos,
-        sin,
-    )
+    if _apply_rotary_emb_flash is not None:
+        rotated = rotary_emb.apply_rotary_emb.forward_cuda(
+            tensor[..., :rotary_dim],
+            cos,
+            sin,
+        )
+    else:
+        x_rot = tensor[..., :rotary_dim]
+        cos_b = cos.unsqueeze(-2)
+        sin_b = sin.unsqueeze(-2)
+        if rotary_emb.is_neox_style:
+            x1, x2 = x_rot.chunk(2, dim=-1)
+            rotated = torch.cat(
+                (x1 * cos_b - x2 * sin_b, x1 * sin_b + x2 * cos_b), dim=-1
+            )
+        else:
+            x1 = x_rot[..., 0::2]
+            x2 = x_rot[..., 1::2]
+            re = x1 * cos_b - x2 * sin_b
+            im = x1 * sin_b + x2 * cos_b
+            rotated = torch.stack((re, im), dim=-1).flatten(-2)
     return torch.cat((rotated, tensor[..., rotary_dim:]), dim=-1)
 
 
