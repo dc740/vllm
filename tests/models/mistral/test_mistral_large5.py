@@ -606,26 +606,40 @@ def test_prepare_ml5_weights_cpu_staging_and_bf16_stray_qscale():
     root = torch.nn.Module()
     root.fp8_proj = _DummyLinear(torch.float8_e4m3fn, unquantized=False)
     root.bf16_proj = _DummyLinear(torch.bfloat16, unquantized=True)
+    root.deq_proj = _DummyLinear(torch.float16, unquantized=True)
 
     torch.manual_seed(1)
     bf16_w = torch.randn(64, 128, dtype=torch.bfloat16) * 0.5
     scale = torch.pow(2.0, torch.randint(-4, 3, (64, 4), dtype=torch.int32).float())
+    qweight, _ = quantize_weight_to_mxfp8(bf16_w, scale)
 
     # Reverse arrival order (BF16 weight before qscale_weight) for MXFP8 target,
-    # and BF16 target with stray qscale_weight/qscale_act (BF16+MXFP4 preset).
+    # BF16 target with stray qscale_weight/qscale_act (BF16+MXFP4 preset), and
+    # a stored-MXFP8 weight on an unquantized target (the Pascal trunk path).
     stream = [
         ("fp8_proj.weight", bf16_w),
         ("fp8_proj.qscale_act", torch.ones(1)),
         ("bf16_proj.qscale_weight", scale),
         ("bf16_proj.qscale_act", torch.ones(1)),
         ("bf16_proj.weight", bf16_w),
+        ("deq_proj.qscale_weight", scale),
+        ("deq_proj.weight", qweight),
         ("fp8_proj.qscale_weight", scale),
     ]
     out = dict(prepare_ml5_weights(root, {}, stream, lambda n: n))
-    assert set(out) == {"fp8_proj.weight", "fp8_proj.weight_scale", "bf16_proj.weight"}
+    assert set(out) == {
+        "fp8_proj.weight",
+        "fp8_proj.weight_scale",
+        "bf16_proj.weight",
+        "deq_proj.weight",
+    }
     assert out["fp8_proj.weight"].dtype == torch.float8_e4m3fn
     assert out["fp8_proj.weight_scale"].dtype == torch.uint8
     assert torch.equal(out["bf16_proj.weight"], bf16_w)
+    assert out["deq_proj.weight"].dtype == torch.bfloat16
+    assert torch.equal(
+        out["deq_proj.weight"], dequantize_fp8_weight_to_bf16(qweight, scale)
+    )
 
 
 def test_ml5_kv_connector_and_ar_wide_geometry():
@@ -937,6 +951,88 @@ def test_ml5_pascal_sparse_mqa_compiles_sm61():
             options={"num_warps": 4},
         )
         assert ".target sm_61" in merge_compiled.asm["ptx"]
+        """
+    )
+
+
+def test_ml5_pascal_wide_residual_compiles_sm61():
+    """Fp16 activations and fp16/fp32 residual streams compile for sm61."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        import triton.language.extra.libdevice as real_tldevice
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.tldevice = real_tldevice
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
+            _fused_wide_read_rms_norm_kernel,
+        )
+
+        logit_ptrs = {
+            "read_logit_ptr",
+            "read_logit2_ptr",
+            "write_logit_ptr",
+            "retention_logit_ptr",
+        }
+        stream_ptrs = {"streams_ptr", "new_streams_ptr"}
+        scale_ptrs = {"q_ptr", "scale_ptr", "q2_ptr", "scale2_ptr"}
+
+        def signature_for(stream_type):
+            signature = {}
+            for param in _fused_wide_read_rms_norm_kernel.params:
+                if param.is_constexpr:
+                    signature[param.name] = "constexpr"
+                elif param.name in logit_ptrs:
+                    signature[param.name] = "*fp32"
+                elif param.name in stream_ptrs:
+                    signature[param.name] = stream_type
+                elif param.name in scale_ptrs:
+                    signature[param.name] = "*u8"
+                elif param.name.endswith("_ptr"):
+                    signature[param.name] = "*fp16"
+                elif param.name in ("eps", "eps2", "max_forget"):
+                    signature[param.name] = "fp32"
+                else:
+                    signature[param.name] = "i32"
+            return signature
+
+        # Nano uses fp16 streams at hidden 3072; Flash uses fp32 streams at
+        # hidden 5632. READ2+WRITE+EXTRA_UPDATE is the widest activation mix.
+        for stream_type, hidden_size, block_size in (
+            ("*fp16", 3072, 4096),
+            ("*fp32", 5632, 8192),
+        ):
+            compiled = triton_compile(
+                ASTSource(
+                    _fused_wide_read_rms_norm_kernel,
+                    signature=signature_for(stream_type),
+                    constexprs={
+                        "NUM_STREAMS": 3,
+                        "HIDDEN_SIZE": hidden_size,
+                        "BLOCK_SIZE": block_size,
+                        "STORE_NORMED": True,
+                        "QUANTIZE": False,
+                        "READ2": True,
+                        "STORE_NORMED2": True,
+                        "QUANTIZE2": False,
+                        "WRITE": True,
+                        "EXTRA_UPDATE": True,
+                        "launch_pdl": False,
+                    },
+                ),
+                target=GPUTarget("cuda", 61, 32),
+                options={"num_warps": 16, "enable_fp_fusion": False},
+            )
+            assert ".target sm_61" in compiled.asm["ptx"]
+            assert compiled.metadata.shared < 48 * 1024
         """
     )
 
