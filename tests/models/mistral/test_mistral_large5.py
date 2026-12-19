@@ -1052,6 +1052,177 @@ def test_ml5_pascal_mxfp4_triton_kernel_numerics_interpreter():
     )
 
 
+def test_ml5_pascal_mxfp4_experts_apply_interpreter():
+    """The modular path handles activation, router weights, EP masks, and reduction."""
+    _run_fresh_python(
+        r"""
+        from unittest.mock import patch
+
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        import vllm.models.mistral.mistral_large5.nvidia.mxfp4_triton_experts as mx
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm.model_executor.layers.fused_moe.config import (
+            FusedMoEConfig,
+            FusedMoEParallelConfig,
+            RoutingMethodType,
+            mxfp4_w4a16_moe_quant_config,
+        )
+        from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2
+        from vllm.platforms import current_platform
+
+        def decode_mxfp4(weight, scales):
+            low = (weight & 0xF).to(torch.int32)
+            high = (weight >> 4).to(torch.int32)
+            magnitudes = torch.tensor(
+                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
+            )
+
+            def values(codes):
+                sign = torch.where((codes & 8) != 0, -1.0, 1.0)
+                return sign * magnitudes[codes & 7]
+
+            scale_f32 = torch.ldexp(
+                torch.ones_like(scales, dtype=torch.float32),
+                scales.to(torch.int32) - 127,
+            ).repeat_interleave(16, dim=2)
+            out = torch.empty(
+                *weight.shape[:2], weight.shape[2] * 2, dtype=torch.float32
+            )
+            out[:, :, 0::2] = values(low) * scale_f32
+            out[:, :, 1::2] = values(high) * scale_f32
+            return out
+
+        def align_block_size(topk_ids, block_size, num_experts, expert_map):
+            flat = topk_ids.flatten()
+            sentinel = flat.numel()
+            rows_out = []
+            expert_out = []
+            total = 0
+            for expert in range(num_experts):
+                rows = [
+                    row for row in range(sentinel) if flat[row].item() == expert
+                ]
+                for start in range(0, len(rows), block_size):
+                    block = rows[start : start + block_size]
+                    rows_out.extend(block + [sentinel] * (block_size - len(block)))
+                    mapped = expert if expert_map is None else expert_map[expert].item()
+                    expert_out.append(mapped)
+                    total += block_size
+            max_rows = sentinel + num_experts * (block_size - 1)
+            sorted_ids = torch.full((max_rows,), sentinel, dtype=torch.int32)
+            sorted_ids[: len(rows_out)] = torch.tensor(rows_out, dtype=torch.int32)
+            max_blocks = -(-max_rows // block_size)
+            expert_ids = torch.full((max_blocks,), -1, dtype=torch.int32)
+            expert_ids[: len(expert_out)] = torch.tensor(expert_out, dtype=torch.int32)
+            return sorted_ids, expert_ids, torch.tensor([total], dtype=torch.int32)
+
+        def moe_sum(input, output, topk_ids=None, expert_map=None):
+            output.zero_()
+            for token in range(output.shape[0]):
+                for slot in range(input.shape[1]):
+                    expert = topk_ids[token, slot].item()
+                    if expert < 0 or expert_map[expert].item() < 0:
+                        continue
+                    output[token] += input[token, slot]
+
+        torch.manual_seed(5)
+        with (
+            patch.object(current_platform, "is_cuda", lambda: True),
+            patch.object(current_platform, "is_cuda_alike", lambda: True),
+        ):
+            moe_config = FusedMoEConfig(
+                num_experts=3,
+                experts_per_token=2,
+                hidden_dim=96,
+                intermediate_size=64,
+                num_local_experts=2,
+                num_logical_experts=3,
+                activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+                device="cuda",
+                routing_method=RoutingMethodType.TopK,
+                moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+                in_dtype=torch.float16,
+                activation_clamped_relu2_limit=16.0,
+            )
+
+        local_experts, tokens, topk, intermediate, hidden = 2, 3, 2, 64, 96
+        w1 = torch.randint(
+            0, 256, (local_experts, intermediate, hidden // 2), dtype=torch.uint8
+        )
+        w1_scale = torch.randint(
+            122, 125, (local_experts, intermediate, hidden // 32), dtype=torch.uint8
+        )
+        w2 = torch.randint(
+            0, 256, (local_experts, hidden, intermediate // 2), dtype=torch.uint8
+        )
+        w2_scale = torch.randint(
+            122, 125, (local_experts, hidden, intermediate // 32), dtype=torch.uint8
+        )
+        quant_config = mxfp4_w4a16_moe_quant_config(
+            w1_scale=w1_scale, w2_scale=w2_scale
+        )
+        experts = mx.ClampedReLU2Mxfp4TritonExperts(moe_config, quant_config)
+        mx.moe_align_block_size = align_block_size
+        mx.ops.moe_sum = moe_sum
+
+        hidden_states = torch.randn(tokens, hidden, dtype=torch.float16)
+        topk_ids = torch.tensor([[0, 2], [1, 0], [2, 1]], dtype=torch.int32)
+        topk_weights = torch.rand(tokens, topk, dtype=torch.float32)
+        expert_map = torch.tensor([0, -1, 1], dtype=torch.int32)
+        output = torch.full((tokens, hidden), torch.nan, dtype=torch.float16)
+        workspace13 = torch.zeros((tokens, topk, hidden), dtype=torch.float16)
+        workspace2 = torch.zeros_like(workspace13)
+        experts.apply(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
+            3,
+            expert_map,
+            None,
+            None,
+            workspace13,
+            workspace2,
+            None,
+            False,
+        )
+
+        w1_ref = decode_mxfp4(w1, w1_scale)
+        w2_ref = decode_mxfp4(w2, w2_scale)
+        reference_acc = torch.zeros(tokens, hidden, dtype=torch.float32)
+        for token in range(tokens):
+            for slot in range(topk):
+                local_expert = expert_map[topk_ids[token, slot]].item()
+                if local_expert < 0:
+                    continue
+                gemm1 = (
+                    hidden_states[token].float() @ w1_ref[local_expert].T
+                ).to(torch.float16)
+                activated = clamped_relu2(gemm1, 16.0)
+                gemm2 = (activated.float() @ w2_ref[local_expert].T).to(torch.float16)
+                contribution = (
+                    gemm2.float() * topk_weights[token, slot]
+                ).to(torch.float16)
+                reference_acc[token] += contribution.float()
+        reference = reference_acc.to(torch.float16)
+        torch.testing.assert_close(output, reference, rtol=2e-3, atol=3e-2)
+        """,
+        triton_interpret=True,
+    )
+
+
 def test_ml5_pascal_mxfp4_triton_kernel_compiles_sm61():
     """Both routed-GEMM variants compile for sm61 within Pascal shared memory."""
     _run_fresh_python(
