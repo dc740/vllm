@@ -30,6 +30,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
     QuarkOCP_MX,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    dequant_mxfp8_to_bf16,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
@@ -424,6 +427,29 @@ def test_mxfp8_weight_only_emulation_fallback(monkeypatch):
             weight_shape=(128, 128), activation_quant_key=None
         )
     assert isinstance(kernel, EmulationMxfp8LinearKernel)
+
+
+@pytest.mark.parametrize("params_dtype", [torch.float16, torch.bfloat16])
+def test_mxfp8_emulation_dequantizes_to_params_dtype(monkeypatch, params_dtype):
+    """Load-time emulation dequant uses the layer dtype, avoiding an fp16
+    activation's full-weight cast to bf16 on every forward."""
+    monkeypatch.setenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "1")
+    weight = torch.ones(2, 32).to(torch.float8_e4m3fn)
+    scale = torch.full((2, 1), 127, dtype=torch.uint8)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+    layer.params_dtype = params_dtype
+
+    kernel = EmulationMxfp8LinearKernel(
+        Mxfp8LinearLayerConfig(weight_shape=weight.shape)
+    )
+    kernel.process_weights_after_loading(layer)
+
+    assert layer.weight.dtype == params_dtype
+    assert torch.equal(
+        layer.weight, dequant_mxfp8_to_bf16(weight, scale).to(params_dtype)
+    )
 
 
 @pytest.mark.parametrize(

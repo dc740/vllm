@@ -1339,10 +1339,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # On hardware without a native MXFP8 kernel (e.g. ROCm gfx942 / MI300), the
-    # MXFP8 emulation path dequantizes weights MXFP8->BF16 once at load time and
-    # runs as a BF16 checkpoint (no per-step dequant). Set to 0 to fall back to
-    # per-step dequant: keeps the 1-byte MXFP8 weights (~half the weight memory)
-    # at the cost of dequantizing every forward step (much slower). Default on.
+    # MXFP8 emulation path dequantizes weights to the layer dtype once at load
+    # time and runs as an unquantized checkpoint (no per-step dequant). Set to 0
+    # to fall back to per-step dequant: keeps the 1-byte MXFP8 weights (~half
+    # the weight memory) at the cost of dequantizing every forward step (much
+    # slower). Default on.
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
