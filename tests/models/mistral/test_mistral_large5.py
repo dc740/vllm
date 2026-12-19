@@ -778,6 +778,52 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
     assert _max_prefill_buffer_size(vllm_config(tiny), head_dim, dtype) == 65536
 
 
+@pytest.mark.parametrize("capability", [61, 70])
+def test_ml5_fused_gdn_decode_prep_large_batch_capability(
+    monkeypatch: pytest.MonkeyPatch, capability: int
+):
+    """Pre-sm70 keeps only the small-batch GEMV: the split-K GEMM's scoped
+    atomics do not compile for Pascal."""
+    from vllm.config import CUDAGraphMode
+    from vllm.models.mistral.mistral_large5.nvidia import gdp, gdp_decode_prep
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    monkeypatch.setattr(gdp_decode_prep.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        gdp_decode_prep.current_platform,
+        "has_device_capability",
+        lambda requested: capability >= requested,
+    )
+    monkeypatch.setattr(
+        gdp,
+        "get_forward_context",
+        lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE),
+    )
+    layer = SimpleNamespace(
+        num_spec=0,
+        conv_kernel_size=4,
+        cake_windows={1},
+        local_v_heads=24,
+        num_householder=3,
+        w_decay_beta=object(),
+    )
+
+    def uses_fused(num_decodes: int) -> bool:
+        metadata = GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decodes,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=num_decodes,
+        )
+        return gdp.MistralGDPAttention._use_fused_decode_prep(layer, metadata)
+
+    assert uses_fused(24)
+    assert uses_fused(25) == (capability >= 70)
+
+
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
 @pytest.mark.parametrize("cake_has_lower_bound", [True, False])
 def test_ml5_cake_gdp_gating_on_decay_lower_bound(

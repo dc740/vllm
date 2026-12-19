@@ -54,6 +54,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
+    gdn_decode_prep_supports_batch,
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
@@ -1105,10 +1106,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             or not (metadata.num_decodes or metadata.num_spec_decodes)
         ):
             return False
+        num_tokens = (
+            metadata.num_spec_decode_tokens
+            if metadata.num_spec_decodes
+            else metadata.num_decodes
+        )
         return (
             self.conv_kernel_size == 4
             and (1 + self.num_spec) in self.cake_windows
             and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
+            and gdn_decode_prep_supports_batch(num_tokens)
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT
         )

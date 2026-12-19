@@ -28,6 +28,14 @@ MAX_NUM_LOGITS = 128
 NUM_SEMAPHORES = 1024
 
 
+def gdn_decode_prep_supports_batch(num_tokens: int) -> bool:
+    """Whether `gdn_decode_prep` has a kernel for this decode batch size."""
+    if num_tokens <= _MAX_GEMV_BATCH:
+        return True
+    # The large-batch split-K reduction uses scoped atomics, added in sm70.
+    return not current_platform.is_cuda() or current_platform.has_device_capability(70)
+
+
 @triton.jit
 def _conv(
     x_ptr: tl.tensor,
