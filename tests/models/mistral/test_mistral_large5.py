@@ -3,6 +3,11 @@
 """Unit tests for vLLM-native Mistral Large 5 config, pattern, and weight mapping."""
 
 import copy
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,6 +39,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mtp import map_ml5_mtp_weight_nam
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
     MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+    prepare_ml5_mxfp4_linear_routed_experts,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
@@ -52,6 +58,25 @@ ML5_FLASH_PATTERN = (
 ML5_NANO_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 )
+
+
+def _run_fresh_python(source: str, *, triton_interpret: bool = False) -> None:
+    root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        f"{root}{os.pathsep}{env['PYTHONPATH']}" if "PYTHONPATH" in env else str(root)
+    )
+    if triton_interpret:
+        env["TRITON_INTERPRET"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source)],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _ml5_flash_params(*, with_vision: bool = True) -> dict:
@@ -843,6 +868,299 @@ def test_ml5_clamped_relu2_flashinfer_activation_type():
     )
 
 
+def test_ml5_mxfp4_linear_scale_padding_is_zeroed():
+    """Out-of-range transport bytes cannot leak into padded expert GEMMs."""
+    torch.manual_seed(0)
+    layer = torch.nn.Module()
+    for name in ("w13_weight", "w2_weight"):
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(
+                torch.full((2, 34, 128), 255, dtype=torch.uint8),
+                requires_grad=False,
+            ),
+        )
+    for name in ("w13_weight_scale", "w2_weight_scale"):
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(
+                torch.full((2, 34, 8), 255, dtype=torch.uint8),
+                requires_grad=False,
+            ),
+        )
+    w13_weight = torch.randint(0, 256, (2, 32, 128), dtype=torch.uint8)
+    w2_weight = torch.randint(0, 256, (2, 32, 128), dtype=torch.uint8)
+    w13_scale = torch.randint(1, 255, (2, 32, 8), dtype=torch.uint8)
+    w2_scale = torch.randint(1, 255, (2, 32, 8), dtype=torch.uint8)
+
+    prepare_ml5_mxfp4_linear_routed_experts(
+        layer, w13_weight, w2_weight, w13_scale, w2_scale
+    )
+
+    for name, transport in (
+        ("w13_weight", w13_weight),
+        ("w2_weight", w2_weight),
+        ("w13_weight_scale", w13_scale),
+        ("w2_weight_scale", w2_scale),
+    ):
+        param = layer.get_parameter(name)
+        assert torch.equal(param[:, :32], transport)
+        assert torch.count_nonzero(param[:, 32:]).item() == 0
+
+
+def test_ml5_pascal_mxfp4_triton_kernel_numerics_interpreter():
+    """The packed-nibble/E8M0 GEMM reproduces dequant+matmul without a GPU."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.mxfp4_triton_experts import (
+            invoke_fused_moe_mxfp4_triton_kernel,
+        )
+
+        def decode_mxfp4(weight, scales):
+            low = (weight & 0xF).to(torch.int32)
+            high = (weight >> 4).to(torch.int32)
+            magnitudes = torch.tensor(
+                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
+            )
+
+            def values(codes):
+                sign = torch.where((codes & 8) != 0, -1.0, 1.0)
+                return sign * magnitudes[codes & 7]
+
+            scale_f32 = torch.ldexp(
+                torch.ones_like(scales, dtype=torch.float32),
+                scales.to(torch.int32) - 127,
+            )
+            scale_bytes = scale_f32.repeat_interleave(16, dim=2)
+            out = torch.empty(
+                *weight.shape[:2], weight.shape[2] * 2, dtype=torch.float32
+            )
+            out[:, :, 0::2] = values(low) * scale_bytes
+            out[:, :, 1::2] = values(high) * scale_bytes
+            return out
+
+        torch.manual_seed(3)
+        experts, intermediate, hidden, tokens, topk = 3, 64, 96, 3, 2
+        hidden_states = torch.randn(tokens, hidden, dtype=torch.float16)
+        w1 = torch.randint(
+            0, 256, (experts, intermediate, hidden // 2), dtype=torch.uint8
+        )
+        w1_scale = torch.randint(
+            118, 132, (experts, intermediate, hidden // 32), dtype=torch.uint8
+        )
+        w1_scale[1, 0, 0] = 0
+        topk_ids = torch.tensor([[0, 2], [1, 0], [2, 1]], dtype=torch.int32)
+
+        routed_rows = list(range(tokens * topk))
+        blocks = []
+        for expert in range(experts):
+            rows = [
+                row
+                for row in routed_rows
+                if topk_ids.flatten()[row].item() == expert
+            ]
+            rows += [tokens * topk] * (16 - len(rows))
+            blocks.append(rows)
+        sorted_token_ids = torch.tensor(sum(blocks, []), dtype=torch.int32)
+        expert_ids = torch.arange(experts, dtype=torch.int32)
+        num_tokens_post_padded = torch.tensor([16 * experts], dtype=torch.int32)
+        config = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+
+        gemm1_out = torch.full(
+            (tokens, topk, intermediate), torch.nan, dtype=torch.float16
+        )
+        invoke_fused_moe_mxfp4_triton_kernel(
+            hidden_states,
+            w1,
+            w1_scale,
+            gemm1_out,
+            None,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            False,
+            topk,
+            config,
+            real_tl.float16,
+        )
+        w1_ref = decode_mxfp4(w1, w1_scale)
+        gemm1_ref = torch.zeros_like(gemm1_out)
+        for token in range(tokens):
+            for slot in range(topk):
+                expert = topk_ids[token, slot].item()
+                gemm1_ref[token, slot] = (
+                    hidden_states[token].float() @ w1_ref[expert].T
+                ).to(torch.float16)
+        assert torch.equal(gemm1_out, gemm1_ref)
+
+        output_width = 64
+        intermediate_states = torch.randn(
+            tokens * topk, intermediate, dtype=torch.float16
+        )
+        w2 = torch.randint(
+            0, 256, (experts, output_width, intermediate // 2), dtype=torch.uint8
+        )
+        w2_scale = torch.randint(
+            118, 132, (experts, output_width, intermediate // 32), dtype=torch.uint8
+        )
+        router_weights = torch.rand(tokens * topk, dtype=torch.float16)
+        gemm2_out = torch.zeros(tokens, topk, output_width, dtype=torch.float16)
+        invoke_fused_moe_mxfp4_triton_kernel(
+            intermediate_states,
+            w2,
+            w2_scale,
+            gemm2_out,
+            router_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            True,
+            1,
+            config,
+            real_tl.float16,
+        )
+        w2_ref = decode_mxfp4(w2, w2_scale)
+        gemm2_ref = torch.zeros_like(gemm2_out)
+        for token in range(tokens):
+            for slot in range(topk):
+                row = token * topk + slot
+                expert = topk_ids[token, slot].item()
+                gemm2_ref[token, slot] = (
+                    (intermediate_states[row].float() @ w2_ref[expert].T)
+                    * router_weights[row].float()
+                ).to(torch.float16)
+        assert torch.equal(gemm2_out, gemm2_ref)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_mxfp4_triton_kernel_compiles_sm61():
+    """Both routed-GEMM variants compile for sm61 within Pascal shared memory."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.mxfp4_triton_experts import (
+            _fused_moe_mxfp4_kernel,
+        )
+
+        signature = {
+            "a_ptr": "*fp16",
+            "b_ptr": "*u8",
+            "c_ptr": "*fp16",
+            "b_scale_ptr": "*u8",
+            "topk_weights_ptr": "*fp16",
+            "sorted_token_ids_ptr": "*i32",
+            "expert_ids_ptr": "*i32",
+            "num_tokens_post_padded_ptr": "*i32",
+            "N": "i32",
+            "K": "i32",
+            "EM": "i32",
+            "num_valid_tokens": "i32",
+            "stride_am": "i32",
+            "stride_ak": "i32",
+            "stride_be": "i32",
+            "stride_bk": "i32",
+            "stride_bn": "i32",
+            "stride_cm": "i32",
+            "stride_cn": "i32",
+            "stride_bse": "i32",
+            "stride_bsk": "i32",
+            "stride_bsn": "i32",
+            "BLOCK_SIZE_M": "constexpr",
+            "BLOCK_SIZE_N": "constexpr",
+            "BLOCK_SIZE_K": "constexpr",
+            "GROUP_SIZE_M": "constexpr",
+            "MUL_ROUTED_WEIGHT": "constexpr",
+            "top_k": "constexpr",
+            "compute_type": "constexpr",
+        }
+        for mul_routed_weight, topk in ((False, 2), (True, 1)):
+            constexprs = {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 32,
+                "BLOCK_SIZE_K": 32,
+                "GROUP_SIZE_M": 1,
+                "MUL_ROUTED_WEIGHT": mul_routed_weight,
+                "top_k": topk,
+                "compute_type": real_tl.float16,
+            }
+            compiled = triton_compile(
+                ASTSource(
+                    _fused_moe_mxfp4_kernel,
+                    signature=signature,
+                    constexprs=constexprs,
+                ),
+                target=GPUTarget("cuda", 61, 32),
+                options={"num_warps": 4, "num_stages": 3},
+            )
+            assert ".target sm_61" in compiled.asm["ptx"]
+            assert compiled.metadata.shared <= 48 * 1024
+
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            _downcast_to_mxfp,
+        )
+
+        quant_signature = {
+            "mx_tensor_ptr": "*u8",
+            "stride_mxt_outer": "i32",
+            "stride_mxt_quant": "constexpr",
+            "mx_scale_ptr": "*u8",
+            "stride_mx_scale_outer": "i32",
+            "stride_mx_scale_quant": "i32",
+            "src_ptr": "*fp16",
+            "stride_src_outer": "i32",
+            "stride_src_quant": "i32",
+            "outer_dim": "i32",
+            "quant_dim": "i32",
+            "BLOCK_SIZE_OUT_DIM": "constexpr",
+            "BLOCK_SIZE_QUANT_DIM": "constexpr",
+        }
+        quant_compiled = triton_compile(
+            ASTSource(
+                _downcast_to_mxfp,
+                signature=quant_signature,
+                constexprs={
+                    "stride_mxt_quant": 1,
+                    "BLOCK_SIZE_OUT_DIM": 128,
+                    "BLOCK_SIZE_QUANT_DIM": 32,
+                },
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 8},
+        )
+        assert ".target sm_61" in quant_compiled.asm["ptx"]
+        """
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_online_mxfp4_quantize_streams_cpu_staged_experts():
     """CPU-staged experts quantize on the accelerator, one expert at a time, to
@@ -1286,6 +1604,101 @@ def test_ml5_hopper_mxfp4_quant_dispatch(
         assert isinstance(method, _DummyPacked) and method.tag is sentinel_packed
     else:
         assert isinstance(method, _DummyOnline) and method.tag is sentinel_online
+
+
+@pytest.mark.parametrize(
+    "cfg_cls",
+    [
+        MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+        MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+    ],
+)
+def test_ml5_pascal_mxfp4_quant_dispatch_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    cfg_cls: type[MistralModelOptMxfp4Mxfp8RoutedExpertsConfig],
+):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.models.mistral.mistral_large5.nvidia import (
+        mxfp4_routed_experts as mre,
+    )
+
+    monkeypatch.setattr(mre.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        mre.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    monkeypatch.delenv("VLLM_PASCAL_MXFP4_MOE", raising=False)
+    assert cfg_cls.get_min_capability() == 90
+
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE", "1")
+    assert cfg_cls.get_min_capability() == 60
+    qcfg = cfg_cls.from_config(
+        {
+            "quant_method": "modelopt",
+            "quantization": {
+                "quant_algo": "MXFP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["*lm_head"],
+            },
+        }
+    )
+    assert qcfg.get_supported_act_dtypes() == [torch.float16]
+
+    sentinel = object()
+
+    class _DummyPascal:
+        def __init__(self, *, moe: Any, packed: bool) -> None:
+            self.tag = sentinel
+            self.moe = moe
+            self.packed = packed
+
+    monkeypatch.setattr(mre, "MistralPascalMxfp4MoEMethod", _DummyPascal)
+    fake_layer = object.__new__(RoutedExperts)
+    fake_layer.moe_config = SimpleNamespace(moe_backend="auto")
+    method = qcfg.get_quant_method(fake_layer, "model.layers.0.mlp.experts")
+    assert isinstance(method, _DummyPascal)
+    assert method.tag is sentinel
+    assert method.packed is False
+
+
+def test_ml5_pascal_mxfp4_method_accepts_clamped_relu2_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia import (
+        mxfp4_routed_experts as mre,
+    )
+
+    monkeypatch.setattr(mre.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(mre.current_platform, "is_cuda_alike", lambda: True)
+    moe_config = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=768,
+        intermediate_size=4096,
+        num_local_experts=4,
+        num_logical_experts=4,
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.float16,
+        activation_clamped_relu2_limit=16.0,
+    )
+
+    method = mre.MistralPascalMxfp4MoEMethod(moe=moe_config)
+
+    assert method.experts_cls is mre.ClampedReLU2Mxfp4TritonExperts
+    assert method.weight_block_size == [1, 32]
+    assert method.maybe_roundup_sizes(
+        768, 4096, torch.float16, moe_config.moe_parallel_config
+    ) == (768, 4096)
 
 
 def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):

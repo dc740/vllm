@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load ML5 routed experts from BF16 or packed MXFP4; serve them as MXFP4 x MXFP8."""
 
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -16,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
     mxfp4_mxfp8_moe_quant_config,
+    mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -43,6 +45,9 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe import (
     FlashInferCuteDSLMxfp4Experts,
+)
+from vllm.models.mistral.mistral_large5.nvidia.mxfp4_triton_experts import (
+    ClampedReLU2Mxfp4TritonExperts,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -158,21 +163,90 @@ def prepare_ml5_mxfp4_routed_experts(
         )
 
 
+@torch.no_grad()
+def prepare_ml5_mxfp4_linear_routed_experts(
+    layer: RoutedExperts,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+) -> None:
+    """Copy transport-format MXFP4 into linear-layout expert buffers.
+
+    This is the scale/weight layout consumed directly by the portable Triton
+    kernel: uint8 (E, N, K/2) weights and uint8 E8M0 (E, N, K/32) scales.
+    """
+    pairs = (
+        (
+            layer.get_parameter("w13_weight"),
+            layer.get_parameter("w13_weight_scale"),
+            w13_weight,
+            w13_weight_scale,
+        ),
+        (
+            layer.get_parameter("w2_weight"),
+            layer.get_parameter("w2_weight_scale"),
+            w2_weight,
+            w2_weight_scale,
+        ),
+    )
+    for destination, destination_scale, weight, scale in pairs:
+        assert isinstance(destination, torch.Tensor), "Missing packed MXFP4 weight"
+        assert isinstance(destination_scale, torch.Tensor), "Missing linear scales"
+        assert all(
+            tensor.dtype == torch.uint8
+            for tensor in (destination, destination_scale, weight, scale)
+        ), "MXFP4 weights and E8M0 scales must remain uint8 bytes"
+        assert weight.ndim == scale.ndim == 3
+        assert weight.shape[2] % 16 == 0
+        assert scale.shape == (
+            weight.shape[0],
+            weight.shape[1],
+            weight.shape[2] // 16,
+        ), "Expected one E8M0 scale per 32 unpacked weight elements"
+        assert destination.shape[0] == destination_scale.shape[0] == weight.shape[0]
+        assert destination_scale.shape == (
+            destination.shape[0],
+            destination.shape[1],
+            destination.shape[2] // 16,
+        ), "Linear scales must match the packed weight layout"
+        assert (
+            weight.shape[1] <= destination.shape[1]
+            and weight.shape[2] <= destination.shape[2]
+        ), "MXFP4 transport shard does not fit the allocated expert weights"
+    for destination, destination_scale, weight, scale in pairs:
+        if destination.shape != weight.shape:
+            destination.zero_()
+            destination_scale.zero_()
+        if destination.data_ptr() != weight.data_ptr():
+            destination[:, : weight.shape[1], : weight.shape[2]].copy_(weight)
+        if destination_scale.data_ptr() != scale.data_ptr():
+            destination_scale[:, : scale.shape[1], : scale.shape[2]].copy_(scale)
+
+
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     """BF16 layerwise loading followed by online MXFP4 encoding, or direct
     loading of checkpoints that already store packed uint8 MXFP4 bytes."""
 
     activation_quant_key = kMxfp8Dynamic
+    experts_cls: ClassVar[type[mk.FusedMoEExperts]] = FlashInferCuteDSLMxfp4Experts
+    required_moe_backends: ClassVar[tuple[str, ...]] = ("auto", "flashinfer_cutedsl")
+    supported_in_dtypes: ClassVar[tuple[torch.dtype, ...]] = (torch.bfloat16,)
+    size_alignment = 128
 
     def __init__(self, *, moe: FusedMoEConfig, packed: bool = False) -> None:
         super().__init__(moe)
         self.packed = packed
-        self.experts_cls = FlashInferCuteDSLMxfp4Experts
         self.weight_block_size = [1, 32]
-        if moe.moe_backend not in ("auto", "flashinfer_cutedsl"):
-            raise ValueError("ML5 MXFP4 routed experts require the CuTe-DSL backend")
-        if moe.has_bias or moe.in_dtype != torch.bfloat16:
-            raise ValueError("ML5 MXFP4 routed experts require unbiased BF16 layers")
+        if moe.moe_backend not in self.required_moe_backends:
+            raise ValueError(
+                f"ML5 MXFP4 routed experts require one of {self.required_moe_backends}"
+            )
+        if moe.has_bias or moe.in_dtype not in self.supported_in_dtypes:
+            raise ValueError(
+                "ML5 MXFP4 routed experts require unbiased layers in "
+                f"{self.supported_in_dtypes}"
+            )
         supported, reason = self.experts_cls.is_supported_config(
             self.experts_cls,
             moe,
@@ -181,7 +255,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             moe.activation_format,
         )
         if not supported:
-            raise NotImplementedError(f"ML5 MXFP4 CuTe experts: {reason}")
+            raise NotImplementedError(f"ML5 MXFP4 experts: {reason}")
 
     @property
     def supports_eplb(self) -> bool:
@@ -201,8 +275,8 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             moe_parallel_config,
         )
         return (
-            round_up(hidden_size, 128),
-            round_up(intermediate_size_per_partition, 128),
+            round_up(hidden_size, self.size_alignment),
+            round_up(intermediate_size_per_partition, self.size_alignment),
         )
 
     def create_weights(
@@ -214,7 +288,9 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs: Any,
     ) -> None:
-        assert params_dtype == torch.bfloat16, "Load MXFP4 expert sources in BF16"
+        assert params_dtype in self.supported_in_dtypes, (
+            f"Load MXFP4 expert sources in {self.supported_in_dtypes}"
+        )
         assert self.moe.w13_num_shards == 1, "ML5 experts have only w1, not gate/up"
         hidden = self.moe.hidden_dim_unpadded
         intermediate = self.moe.intermediate_size_per_partition_unpadded
@@ -281,6 +357,11 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         module.w2_input_scale = None
         initialize_online_processing(layer)
 
+    def _make_stable_scale_parameter(
+        self, scale: torch.Tensor, rows: int, groups: int
+    ) -> torch.Tensor:
+        return _empty_mma_scales(scale, rows, groups)
+
     def _setup_kernel(
         self,
         layer: RoutedExperts,
@@ -311,14 +392,18 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         replace_parameter(
             layer,
             "w13_weight_scale",
-            _empty_mma_scales(w13_weight_scale, intermediate, hidden // 32),
+            self._make_stable_scale_parameter(
+                w13_weight_scale, intermediate, hidden // 32
+            ),
         )
         replace_parameter(
             layer,
             "w2_weight_scale",
-            _empty_mma_scales(w2_weight_scale, hidden, intermediate // 32),
+            self._make_stable_scale_parameter(
+                w2_weight_scale, hidden, intermediate // 32
+            ),
         )
-        prepare_ml5_mxfp4_routed_experts(
+        self._prepare_packed_routed_experts(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
         )
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
@@ -329,15 +414,27 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             allow_new_interface=True,
             use_monolithic=False,
         )
-        assert prepare_finalize is not None, "CuTe experts need prepare/finalize"
-        assert (
-            prepare_finalize.activation_format == mk.FusedMoEActivationFormat.Standard
-        ), "ML5 CuTe experts require Standard activation dispatch"
+        assert prepare_finalize is not None, "ML5 MXFP4 experts need prepare/finalize"
+        assert self.experts_cls.activation_format().is_superset(
+            prepare_finalize.activation_format
+        ), "ML5 MXFP4 experts do not support the dispatch activation format"
         self.moe_kernel = mk.FusedMoEKernel(
             prepare_finalize,
             self.experts_cls(self.moe, self.moe_quant_config),
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def _prepare_packed_routed_experts(
+        self,
+        layer: RoutedExperts,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+    ) -> None:
+        prepare_ml5_mxfp4_routed_experts(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         return mxfp4_mxfp8_moe_quant_config(
@@ -383,11 +480,11 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                     f"Missing stable CuTe parameter {name}"
                 )
                 layer.register_parameter(name, parameter)
-            prepare_ml5_mxfp4_routed_experts(layer, w13, w2, w13_scale, w2_scale)
+            self._prepare_packed_routed_experts(layer, w13, w2, w13_scale, w2_scale)
             cast("Any", layer)._already_called_process_weights_after_loading = True
             return
-        assert w13.dtype == w2.dtype == torch.bfloat16, (
-            "MXFP4 must encode original BF16 experts, not MXFP8 dequantization"
+        assert w13.dtype == w2.dtype and w13.dtype in self.supported_in_dtypes, (
+            f"MXFP4 must encode original experts in {self.supported_in_dtypes}"
         )
         self._zero_padding(layer, w13, w2)
         w13_weight, w13_scale = _quantize_mxfp4_moe_weight(w13)
@@ -395,6 +492,45 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         self._setup_kernel(layer, w13_weight, w2_weight, w13_scale, w2_scale)
         self.release_requantization_source_weights(layer)
         cast("Any", layer)._already_called_process_weights_after_loading = True
+
+
+class MistralPascalMxfp4MoEMethod(MistralMxfp4Mxfp8BF16MoEMethod):
+    """Weight-only MXFP4 experts on Pascal, without activation quantization.
+
+    The checkpoint's MXFP8 expert-activation recipe is intentionally executed
+    in higher-precision fp16/fp32 arithmetic here: Pascal has neither the MXFP8
+    conversion instructions nor the tensor-core grouped GEMMs used by the SM90
+    path.
+    """
+
+    experts_cls = ClampedReLU2Mxfp4TritonExperts
+    required_moe_backends = ("auto", "triton")
+    supported_in_dtypes = (torch.bfloat16, torch.float16)
+    size_alignment = 32
+
+    def _make_stable_scale_parameter(
+        self, scale: torch.Tensor, rows: int, groups: int
+    ) -> torch.Tensor:
+        shape = (scale.shape[0], rows, groups)
+        return scale if scale.shape == shape else scale.new_empty(shape)
+
+    def _prepare_packed_routed_experts(
+        self,
+        layer: RoutedExperts,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+    ) -> None:
+        prepare_ml5_mxfp4_linear_routed_experts(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+        return mxfp4_w4a16_moe_quant_config(
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+        )
 
 
 class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):
@@ -440,10 +576,19 @@ class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):
 
 
 ML5_MXFP4_MOE_METHODS = (
+    MistralPascalMxfp4MoEMethod,
     MistralMxfp4Mxfp8BF16MoEMethod,
     MistralHopperOnlineMxfp4MoEMethod,
     Mxfp4MoEMethod,
 )
+
+
+def _pascal_mxfp4_moe_enabled() -> bool:
+    return (
+        envs.VLLM_PASCAL_MXFP4_MOE
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(60)
+    )
 
 
 class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
@@ -455,8 +600,15 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     def get_name(cls) -> str:  # type: ignore[override]
         return ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
 
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        if _pascal_mxfp4_moe_enabled():
+            return [torch.float16]
+        return super().get_supported_act_dtypes()
+
     @classmethod
     def get_min_capability(cls) -> int:
+        if _pascal_mxfp4_moe_enabled():
+            return 60
         return 90
 
     @classmethod
@@ -503,6 +655,10 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
                 if self.packed_routed_experts:
                     return Mxfp4MoEMethod(moe=layer.moe_config)
                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
+            if _pascal_mxfp4_moe_enabled():
+                return MistralPascalMxfp4MoEMethod(
+                    moe=layer.moe_config, packed=self.packed_routed_experts
+                )
             return MistralMxfp4Mxfp8BF16MoEMethod(
                 moe=layer.moe_config, packed=self.packed_routed_experts
             )
