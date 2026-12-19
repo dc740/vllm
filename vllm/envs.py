@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     VLLM_PASCAL_FORCE_TRITON_PREFILL: bool = False
     VLLM_PASCAL_GDN_DECODE: bool = True
     VLLM_PASCAL_MXFP4_MOE: bool = False
+    VLLM_PASCAL_SPARSE_MQA: bool = False
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -1267,6 +1268,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # machine and must remain easy to disable if numerical issues appear.
     "VLLM_PASCAL_MXFP4_MOE": lambda: (
         os.environ.get("VLLM_PASCAL_MXFP4_MOE", "0").strip().lower() in ("1", "true")
+    ),
+    # If set, enable the Triton sparse-MQA attention backend on pre-sm70 CUDA.
+    # It is opt-in because only offline sm61 compilation and interpreter
+    # numerics have been validated, not execution on Pascal hardware.
+    "VLLM_PASCAL_SPARSE_MQA": lambda: (
+        os.environ.get("VLLM_PASCAL_SPARSE_MQA", "0").strip().lower() in ("1", "true")
     ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (

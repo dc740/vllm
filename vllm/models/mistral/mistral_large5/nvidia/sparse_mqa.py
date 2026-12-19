@@ -34,6 +34,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -167,9 +168,10 @@ def _sm100_sparse_mqa_kernels() -> tuple[Any, Any, Any] | None:
 
 
 class MistralSparseMQABackend(AttentionBackend):
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
+        "float16",
         "bfloat16",
         "fp8_ds_mla",
     ]
@@ -224,8 +226,20 @@ class MistralSparseMQABackend(AttentionBackend):
         return head_size_v == _HEAD_SIZE
 
     @classmethod
+    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        if kv_cache_dtype == "fp8_ds_mla" and (
+            current_platform.is_device_capability_family(60)
+        ):
+            # sm61 Triton has no e4m3 dtype; the FP8 sparse-MQA kernels do not
+            # compile there.
+            return False
+        return super().supports_kv_cache_dtype(kv_cache_dtype)
+
+    @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        return capability.major in (9, 10) or (
+            capability.major == 6 and envs.VLLM_PASCAL_SPARSE_MQA
+        )
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -469,6 +483,10 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 "times the DCP size"
             )
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
+        if self.is_fp8 and current_platform.is_device_capability_family(60):
+            raise NotImplementedError(
+                "SPARSE_MQA fp8_ds_mla needs Triton's e4m3 dtype, unsupported on sm61"
+            )
         sm100_kernels = (
             _sm100_sparse_mqa_kernels()
             if current_platform.is_cuda()
@@ -493,7 +511,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             workspace_rows = _prefill_workspace_rows(vllm_config)
             self.workspace_spec = (
                 (workspace_rows, 1, 2 * _HEAD_SIZE),
-                torch.bfloat16,
+                cast("torch.dtype", vllm_config.model_config.dtype),
             )
             # Reserve it now, so that the memory profile counts it.
             current_workspace_manager().get_simultaneous(self.workspace_spec)

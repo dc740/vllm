@@ -637,6 +637,35 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             assert 32 <= th <= 1024 and th % 32 == 0
 
 
+def test_ml5_sparse_mqa_pascal_gate_and_dtypes(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.delenv("VLLM_PASCAL_SPARSE_MQA", raising=False)
+    assert not MistralSparseMQABackend.supports_compute_capability(
+        DeviceCapability(6, 1)
+    )
+    monkeypatch.setenv("VLLM_PASCAL_SPARSE_MQA", "1")
+    assert MistralSparseMQABackend.supports_compute_capability(DeviceCapability(6, 1))
+    assert MistralSparseMQABackend.supports_compute_capability(DeviceCapability(9, 0))
+    assert MistralSparseMQABackend.supports_dtype(torch.float16)
+    assert MistralSparseMQABackend.supports_dtype(torch.bfloat16)
+
+    monkeypatch.setattr(
+        sparse_mqa.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    assert not MistralSparseMQABackend.supports_kv_cache_dtype("fp8_ds_mla")
+    assert MistralSparseMQABackend.supports_kv_cache_dtype("float16")
+    monkeypatch.setattr(
+        sparse_mqa.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 90,
+    )
+    assert MistralSparseMQABackend.supports_kv_cache_dtype("fp8_ds_mla")
+
+
 # Model-variant coverage: behavior that differs between ML5 nano and flash, and
 # vLLM-native helper plumbing.
 
@@ -823,6 +852,181 @@ def test_ml5_sparse_mqa_sm100_kernel_selection():
             assert kernels is None
     finally:
         sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
+
+
+def test_ml5_pascal_sparse_mqa_compiles_sm61():
+    """The Pascal sparse-MQA tile fits sm61 shared memory in final and split-K."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+            _sparse_mqa_bf16_final_kernel,
+            _sparse_mqa_bf16_split_kernel,
+            _sparse_mqa_merge_kernel,
+        )
+
+        def signature_for(kernel, pointer_types):
+            signature = {}
+            for param in kernel.params:
+                if param.is_constexpr:
+                    signature[param.name] = "constexpr"
+                elif param.name in pointer_types:
+                    signature[param.name] = pointer_types[param.name]
+                elif param.name == "sm_scale_log2":
+                    signature[param.name] = "fp32"
+                else:
+                    signature[param.name] = "i32"
+            return signature
+
+        pointer_types = {
+            "q_ptr": "*fp16",
+            "kv_ptr": "*fp16",
+            "out_ptr": "*fp16",
+            "indices_ptr": "*i32",
+            "topk_length_ptr": "*i32",
+            "max_logits_ptr": "*fp32",
+            "lse_ptr": "*fp32",
+            "mid_out_ptr": "*fp32",
+            "mid_lse_ptr": "*fp32",
+            "mid_max_ptr": "*fp32",
+        }
+        constexprs = {
+            "BLOCK_H": 16,
+            "BLOCK_N": 16,
+            "HEAD_DIM": 256,
+            "HAS_TOPK_LENGTH": True,
+            "LOGE2_VAL": 1.4426950408889634,
+        }
+        for kernel in (_sparse_mqa_bf16_final_kernel, _sparse_mqa_bf16_split_kernel):
+            kernel_constexprs = dict(constexprs)
+            if kernel is _sparse_mqa_bf16_split_kernel:
+                kernel_constexprs["NUM_KV_SPLITS"] = 2
+            compiled = triton_compile(
+                ASTSource(
+                    kernel,
+                    signature=signature_for(kernel, pointer_types),
+                    constexprs=kernel_constexprs,
+                ),
+                target=GPUTarget("cuda", 61, 32),
+                options={"num_warps": 8, "num_stages": 1},
+            )
+            assert ".target sm_61" in compiled.asm["ptx"]
+            assert compiled.metadata.shared < 48 * 1024
+
+        merge_compiled = triton_compile(
+            ASTSource(
+                _sparse_mqa_merge_kernel,
+                signature=signature_for(_sparse_mqa_merge_kernel, pointer_types),
+                constexprs={
+                    "NUM_KV_SPLITS": 2,
+                    "BLOCK_H": 16,
+                    "BLOCK_DV_TILE": 128,
+                },
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 4},
+        )
+        assert ".target sm_61" in merge_compiled.asm["ptx"]
+        """
+    )
+
+
+def test_ml5_pascal_sparse_mqa_fp16_numerics_interpreter():
+    """FP16 sparse MQA matches a reference in both single-pass and split-K."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+            _launch_config_for,
+            triton_sparse_mqa_fwd,
+        )
+        from vllm.platforms import current_platform
+
+        current_platform.is_cuda = lambda: True
+        current_platform.is_device_capability_family = lambda family: family == 60
+        assert _launch_config_for(32) == (16, 16, 8, 1)
+
+        torch.manual_seed(0)
+        tokens, heads, rows, topk = 2, 16, 24, 32
+        q = torch.randn(tokens, heads, 256, dtype=torch.float16) * 0.25
+        kv = torch.randn(rows, 1, 512, dtype=torch.float16) * 0.25
+        indices = torch.full((tokens, 1, topk), -1, dtype=torch.int32)
+        indices[0, 0, :10] = torch.randperm(rows, dtype=torch.int32)[:10]
+        indices[1, 0, :8] = torch.randint(0, rows + 4, (8,), dtype=torch.int32)
+        valid_counts = torch.tensor([10, 0], dtype=torch.int32)
+        sm_scale = 0.0625
+
+        reference = torch.zeros_like(q)
+        reference_lse = torch.full(
+            (tokens, heads), float("inf"), dtype=torch.float32
+        )
+        reference_max = torch.full(
+            (tokens, heads), -float("inf"), dtype=torch.float32
+        )
+        for token in range(tokens):
+            count = int(valid_counts[token])
+            if count == 0:
+                continue
+            for head in range(heads):
+                selected = indices[token, 0, :count].long()
+                selected = selected[(selected >= 0) & (selected < rows)]
+                if len(selected) == 0:
+                    continue
+                keys = kv[selected, 0, :256].float()
+                values = kv[selected, 0, 256:].float()
+                logits = (q[token, head].float() @ keys.T) * sm_scale
+                probs = torch.softmax(logits, dim=-1)
+                reference[token, head] = (
+                    probs.to(torch.float16).float() @ values
+                ).to(torch.float16)
+                reference_lse[token, head] = torch.logsumexp(logits, dim=-1)
+                reference_max[token, head] = logits.max()
+
+        out = torch.empty_like(q)
+        for num_splits in (1, 2):
+            actual, max_logits, lse = triton_sparse_mqa_fwd(
+                q,
+                kv,
+                indices,
+                sm_scale,
+                None,
+                valid_counts,
+                out,
+                num_splits=num_splits,
+            )
+            torch.testing.assert_close(actual, reference, rtol=0.0, atol=3e-4)
+            for actual_stat, reference_stat in (
+                (lse, reference_lse),
+                (max_logits, reference_max),
+            ):
+                finite = torch.isfinite(reference_stat)
+                assert torch.equal(torch.isfinite(actual_stat), finite)
+                assert torch.equal(actual_stat[~finite], reference_stat[~finite])
+                torch.testing.assert_close(
+                    actual_stat[finite], reference_stat[finite], rtol=1e-5, atol=1e-5
+                )
+        """,
+        triton_interpret=True,
+    )
 
 
 def test_ml5_clamped_relu2_moe_activation_plumbing():
@@ -1549,6 +1753,51 @@ def test_ml5_sigmoid_bias_routing_resolves_padding_mask(
     assert torch.all(topk_weights[padding] == 0.0)
     assert torch.all(topk_ids[~padding] >= 0)
     assert torch.allclose(topk_weights[~padding].sum(dim=-1), torch.ones(2), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("family", "expected_cache_dtype"), [(60, "auto"), (90, "fp8_ds_mla")]
+)
+def test_ml5_sparse_mqa_kv_cache_default_by_capability(
+    monkeypatch: pytest.MonkeyPatch, family: int, expected_cache_dtype: str
+):
+    """Pascal keeps auto (fp16) KV because e4m3 Triton kernels do not compile."""
+    from vllm.model_executor.models import config as models_config
+
+    monkeypatch.setattr(
+        models_config.HybridAttentionMambaModelConfig,
+        "verify_and_update_config",
+        staticmethod(lambda _cfg: None),
+    )
+    monkeypatch.setattr(
+        "vllm.models.mistral.mistral_large5.nvidia.fp8_scales."
+        "exclude_ml5_modules_without_fp8_scales",
+        lambda _cfg: None,
+    )
+    monkeypatch.setattr(
+        models_config, "_set_deepseek_indexer_logits_dtype", lambda _cfg: None
+    )
+    monkeypatch.setattr(models_config.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        models_config.current_platform,
+        "is_device_capability_family",
+        lambda requested: requested == family,
+    )
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=64),
+            multimodal_config=None,
+        ),
+        kernel_config=SimpleNamespace(enable_flashinfer_autotune=False),
+        compilation_config=SimpleNamespace(_attention_ops=[], splitting_ops=[]),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto", user_specified_block_size=False, block_size=16
+        ),
+    )
+
+    models_config.MistralLarge5ForCausalLMConfig.verify_and_update_config(cfg)
+
+    assert cfg.cache_config.cache_dtype == expected_cache_dtype
 
 
 def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatch):

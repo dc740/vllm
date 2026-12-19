@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton kernels for `SPARSE_MQA` (head dim 256, BF16 and `fp8_ds_mla` KV).
+"""Triton kernels for `SPARSE_MQA` (head dim 256, 16-bit and `fp8_ds_mla` KV).
 
 Provides Triton sparse MQA kernels for both SM90 and SM100 GPUs:
-- `triton_sparse_mqa_fwd`: BF16 `[K (256) | V (256)]` rows.
+- `triton_sparse_mqa_fwd`: FP16/BF16 `[K (256) | V (256)]` rows.
 - `triton_sparse_mqa_fp8_fwd`: 528-byte `fp8_ds_mla` rows
   `[K e4m3 (256) | V e4m3 (256) | 4 fp32 power-of-two scales]`.
 - `triton_sparse_mqa_fp8_gather_bf16`: exact dequantization of selected FP8
-  rows into a BF16 `[K | V]` prefill workspace.
+  rows into a 16-bit `[K | V]` prefill workspace.
 
 Both attention kernels support 1..128 query heads, `topk_length` early exit,
 `-1` / out-of-range index masking (never reading masked KV rows), split-K for
@@ -22,6 +22,7 @@ import torch
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -708,7 +709,7 @@ def _gather_mqa_fp8_rows_kernel(
         ).to(tl.float32)
         tl.store(
             dst_base + g * GROUP_SIZE + cols,
-            (vals * scale).to(tl.bfloat16),
+            (vals * scale).to(out_ptr.dtype.element_ty),
         )
 
 
@@ -739,6 +740,18 @@ def _block_h_for(num_heads: int) -> int:
     return min(64, max(16, triton.next_power_of_2(num_heads)))
 
 
+def _launch_config_for(num_heads: int) -> tuple[int, int, int, int]:
+    """`(BLOCK_H, BLOCK_N, num_warps, num_stages)` for this platform."""
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(60):
+        # Pascal lowers tl.dot to scalar FMAs. Eight warps distribute the
+        # [16, 256] fp32 accumulator without register spills, while BLOCK_N=16
+        # keeps the K/V tiles below sm61's 48 KiB shared-memory limit.
+        block_h = min(16, max(1, triton.next_power_of_2(num_heads)))
+        return block_h, 16, 8, 1
+    block_h = _block_h_for(num_heads)
+    return block_h, _BLOCK_N, 4 if block_h <= 32 else 8, 2
+
+
 def _run_sparse_mqa(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -758,7 +771,9 @@ def _run_sparse_mqa(
         f"Expected 3D q, kv, and indices, got shapes {tuple(q.shape)}, "
         f"{tuple(kv.shape)}, and {tuple(indices.shape)}"
     )
-    assert q.dtype == torch.bfloat16, f"Expected bfloat16 q, got {q.dtype}"
+    assert q.dtype in (torch.float16, torch.bfloat16), (
+        f"Expected fp16 or bf16 q, got {q.dtype}"
+    )
     s_q, h_q, d = q.shape
     assert d == _HEAD_DIM, f"Expected head dim {_HEAD_DIM}, got {d}"
     assert 1 <= h_q <= _MAX_NUM_HEADS, f"Expected 1..{_MAX_NUM_HEADS} heads, got {h_q}"
@@ -789,9 +804,9 @@ def _run_sparse_mqa(
             f"ptr%4={kv.data_ptr() % 4} and stride(0)={kv.stride(0)}"
         )
     else:
-        assert kv.dtype == torch.bfloat16 and kv.shape[2] == 2 * _HEAD_DIM, (
-            f"Expected bfloat16 KV rows of width {2 * _HEAD_DIM}, got {kv.dtype} "
-            f"{tuple(kv.shape)}"
+        assert kv.dtype == q.dtype and kv.shape[2] == 2 * _HEAD_DIM, (
+            f"Expected KV rows of width {2 * _HEAD_DIM} in q's dtype, got "
+            f"{kv.dtype} {tuple(kv.shape)} for q dtype {q.dtype}"
         )
 
     if out is None:
@@ -809,7 +824,7 @@ def _run_sparse_mqa(
     if s_q == 0:
         return out, max_logits, lse
 
-    block_h = _block_h_for(h_q)
+    block_h, block_n, num_warps, num_stages = _launch_config_for(h_q)
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:
@@ -821,7 +836,6 @@ def _run_sparse_mqa(
     has_topk_length = topk_length is not None
     topk_len_arg = topk_length if topk_length is not None else q
     sm_scale_log2 = float(sm_scale) * LOG2E
-    num_warps = 4 if block_h <= 32 else 8
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -848,12 +862,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=block_n,
                 GROUP_SIZE=_GROUP_SIZE,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=num_stages,
             )
         else:
             _sparse_mqa_bf16_final_kernel[grid](
@@ -877,12 +891,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=block_n,
                 HEAD_DIM=_HEAD_DIM,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=num_stages,
             )
         return out, max_logits, lse
 
@@ -918,12 +932,12 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             GROUP_SIZE=_GROUP_SIZE,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=num_stages,
         )
     else:
         _sparse_mqa_bf16_split_kernel[split_grid](
@@ -950,12 +964,12 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             HEAD_DIM=_HEAD_DIM,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=num_stages,
         )
 
     num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV
@@ -995,7 +1009,7 @@ def triton_sparse_mqa_fwd(
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Triton BF16 sparse MQA attention (`[K (256) | V (256)]` rows)."""
+    """Triton FP16/BF16 sparse MQA attention (`[K (256) | V (256)]` rows)."""
     return _run_sparse_mqa(
         q,
         kv,
@@ -1038,7 +1052,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
     rows: torch.Tensor,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
+    """Dequantize selected 528-byte FP8 sparse MQA rows into 16-bit `[K | V]`
     rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
     assert kv.ndim == 3 and kv.shape[1] == 1 and kv.shape[2] == FP8_ROW_BYTES, (
         f"Expected kv shape (S_kv, 1, {FP8_ROW_BYTES}), got {tuple(kv.shape)}"
@@ -1061,7 +1075,9 @@ def triton_sparse_mqa_fp8_gather_bf16(
         assert out.shape == (num_rows, 1, 2 * _HEAD_DIM), (
             f"Expected out shape {(num_rows, 1, 2 * _HEAD_DIM)}, got {tuple(out.shape)}"
         )
-        assert out.dtype == torch.bfloat16, f"Expected bfloat16 out, got {out.dtype}"
+        assert out.dtype in (torch.float16, torch.bfloat16), (
+            f"Expected fp16 or bf16 out, got {out.dtype}"
+        )
         assert out.stride(-1) == 1, (
             f"Expected contiguous last dim on out, got strides {out.stride()}"
         )

@@ -224,11 +224,16 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         if getattr(text_config, "index_topk", None):
             _set_deepseek_indexer_logits_dtype(vllm_config)
             # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
-            # halve KV-cache footprint with matching accuracy; pass
-            # --kv-cache-dtype to override.
+            # halve KV-cache footprint with matching accuracy, except on Pascal
+            # where Triton has no e4m3 dtype; pass --kv-cache-dtype to override.
             if cache_config.cache_dtype == "auto":
-                cache_config.cache_dtype = "fp8_ds_mla"
-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+                if current_platform.is_device_capability_family(60):
+                    logger.info_once(
+                        "Using 16-bit kv-cache for MistralLarge5 DSA on Pascal"
+                    )
+                else:
+                    cache_config.cache_dtype = "fp8_ds_mla"
+                    logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
             if not cache_config.user_specified_block_size:
                 cache_config.block_size = 64
 
