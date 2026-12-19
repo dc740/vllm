@@ -25,9 +25,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_mi
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
+    KimiK3IndexerMetadataBuilder,
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+    PascalSparseAttnIndexer,
+    is_pascal_indexer_supported,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
@@ -38,12 +43,13 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -460,6 +466,10 @@ def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
     """Elements per token of the indexer key cache and their dtype."""
     head_dim = config.index_head_dim
     if getattr(config, "dsa_fp8_indexer", True):
+        if head_dim == 128 and is_pascal_indexer_supported():
+            # Pascal materializes software-e4m3-round-tripped keys exactly in
+            # BF16: neither Triton FP8 nor DeepGEMM's scaled-FP8 cache is available.
+            return head_dim, torch.bfloat16
         return head_dim + head_dim // 128 * 4, torch.uint8
     return head_dim, torch.bfloat16
 
@@ -519,6 +529,23 @@ def packed_hybrid_block_size(
     return max(block_size, user_block_size)
 
 
+class MistralLarge5IndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> AttentionCGSupport:
+        if is_pascal_indexer_supported():
+            # Decode logits are sized to the changing maximum sequence length.
+            return AttentionCGSupport.NEVER
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
+
+class MistralLarge5IndexerBackend(KimiK3IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[MistralLarge5IndexerMetadataBuilder]:
+        return MistralLarge5IndexerMetadataBuilder
+
+
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the ML5 DSA indexer."""
 
@@ -563,7 +590,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.self_addressed:
-            return KimiK3IndexerBackend
+            return MistralLarge5IndexerBackend
         return DeepseekV32IndexerBackend
 
 
@@ -624,11 +651,13 @@ class MistralLarge5Indexer(nn.Module):
         self.k_norm = LayerNorm(self.head_dim, eps=eps)
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         self.topk_indices_buffer = topk_indices_buffer
+        self.use_pascal_indexer = self.head_dim == 128 and is_pascal_indexer_supported()
         self.use_fused_fp8 = (
             self.is_fp8
             and current_platform.is_cuda()
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not self.use_pascal_indexer
         )
 
         cache_head_dim, cache_dtype = indexer_cache_row(config)
@@ -638,21 +667,33 @@ class MistralLarge5Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             self_addressed=True,
         )
-        max_total_seq_len = _max_prefill_buffer_size(
-            vllm_config, cache_head_dim, cache_dtype
-        )
-        self.indexer_op = SparseAttnIndexer(
-            self.k_cache,
-            self.quant_block_size,
-            "ue8m0",
-            self.topk_tokens,
-            self.head_dim,
-            vllm_config.model_config.max_model_len,
-            max_total_seq_len,
-            topk_indices_buffer,
-            skip_k_cache_insert=self.use_fused_fp8,
-            skip_topk_buffer_clear=self.use_fused_fp8,
-        )
+        if self.use_pascal_indexer:
+            self.indexer_op = PascalSparseAttnIndexer(
+                self.k_cache,
+                self.topk_tokens,
+                self.head_dim,
+                vllm_config.model_config.max_model_len,
+                topk_indices_buffer,
+                self.is_fp8,
+                self.q_amax_floor,
+                self.k_amax_floor,
+            )
+        else:
+            max_total_seq_len = _max_prefill_buffer_size(
+                vllm_config, cache_head_dim, cache_dtype
+            )
+            self.indexer_op = SparseAttnIndexer(
+                self.k_cache,
+                self.quant_block_size,
+                "ue8m0",
+                self.topk_tokens,
+                self.head_dim,
+                vllm_config.model_config.max_model_len,
+                max_total_seq_len,
+                topk_indices_buffer,
+                skip_k_cache_insert=self.use_fused_fp8,
+                skip_topk_buffer_clear=self.use_fused_fp8,
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q_in = self.q_input_norm(hidden_states)
@@ -660,6 +701,13 @@ class MistralLarge5Indexer(nn.Module):
         q = q.view(-1, self.n_heads, self.head_dim)
         kw, _ = self.wk_weights_proj(hidden_states)
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
+
+        if self.use_pascal_indexer:
+            # The FP8 round-trip stays inside the split custom op: inductor's
+            # Triton FP8 casts do not compile on Pascal.
+            k = self.k_norm(k)
+            weights = weights.float() * self.weights_scale
+            return self.indexer_op(hidden_states, q, k, weights)
 
         if self.use_fused_fp8:
             q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(

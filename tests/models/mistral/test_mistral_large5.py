@@ -778,6 +778,94 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
     assert _max_prefill_buffer_size(vllm_config(tiny), head_dim, dtype) == 65536
 
 
+def test_ml5_pascal_indexer_fp8_roundtrip():
+    """UE8M0-scaled e4m3 values round-trip exactly through the BF16 cache."""
+    from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+        quantize_indexer_fp8,
+    )
+
+    torch.manual_seed(0)
+    x = torch.randn(7, 4, 128, dtype=torch.float16) * torch.exp2(
+        torch.randint(-12, 9, (7, 4, 128)).half()
+    )
+    x[0].zero_()
+    x[1, 0, 0] = torch.finfo(torch.float16).max
+    x[1, 0, 1] = 2**-24
+    for floor in (0.0, 1e-10, 1e-3):
+        actual = quantize_indexer_fp8(x, floor, torch.bfloat16)
+        assert torch.isfinite(actual[1]).all()
+        x32 = x.float()
+        scale_ratio = torch.clamp_min(x32.abs().amax(dim=-1), floor) / 448.0
+        scale = torch.exp2(torch.ceil(torch.log2(scale_ratio)))
+        quant_scale = torch.where(scale == 0, scale, scale.reciprocal())
+        exponents = torch.log2(scale[scale != 0])
+        assert torch.equal(exponents, torch.round(exponents))
+        expected = (
+            torch.clamp(x32 * quant_scale.unsqueeze(-1), -448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .float()
+            * scale.unsqueeze(-1)
+        ).to(torch.bfloat16)
+        assert torch.equal(actual, expected)
+
+
+def test_ml5_pascal_indexer_uses_bf16_cache_row(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral_large5.nvidia import pascal_indexer
+    from vllm.models.mistral.mistral_large5.nvidia.indexer import indexer_cache_row
+
+    text = adapt_config_dict(_ml5_flash_params(with_vision=False), defaults={})
+    monkeypatch.setattr(pascal_indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        pascal_indexer.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    assert indexer_cache_row(text) == (128, torch.bfloat16)
+
+    monkeypatch.setattr(
+        pascal_indexer.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 90,
+    )
+    assert indexer_cache_row(text) == (132, torch.uint8)
+
+
+def test_ml5_pascal_indexer_disables_full_cudagraphs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Dynamically sized decode logits cannot be frozen in a full CUDA graph."""
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.models.mistral.mistral_large5.nvidia import pascal_indexer
+    from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+        MistralLarge5IndexerMetadataBuilder,
+    )
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.kv_cache_interface import KVCacheSpec
+
+    cfg = VllmConfig(device_config=DeviceConfig("cpu"))
+    spec = KVCacheSpec(block_size=64)
+    monkeypatch.setattr(pascal_indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        pascal_indexer.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    assert (
+        MistralLarge5IndexerMetadataBuilder.get_cudagraph_support(cfg, spec)
+        is AttentionCGSupport.NEVER
+    )
+
+    monkeypatch.setattr(
+        pascal_indexer.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 90,
+    )
+    assert (
+        MistralLarge5IndexerMetadataBuilder.get_cudagraph_support(cfg, spec)
+        is not AttentionCGSupport.NEVER
+    )
+
+
 @pytest.mark.parametrize("capability", [61, 70])
 def test_ml5_fused_gdn_decode_prep_large_batch_capability(
     monkeypatch: pytest.MonkeyPatch, capability: int
@@ -1001,6 +1089,86 @@ def test_ml5_pascal_sparse_mqa_compiles_sm61():
     )
 
 
+def test_ml5_pascal_indexer_kernels_compile_sm61():
+    """The BF16 cache writer and paged logits kernel compile for sm61."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            _pascal_indexer_k_cache_write_kernel,
+            _pascal_indexer_logits_kernel,
+        )
+
+        def signature_for(kernel, pointer_types):
+            signature = {}
+            for param in kernel.params:
+                if param.is_constexpr:
+                    signature[param.name] = "constexpr"
+                elif param.name in pointer_types:
+                    signature[param.name] = pointer_types[param.name]
+                else:
+                    signature[param.name] = "i32"
+            return signature
+
+        write_pointers = {
+            "k_ptr": "*bf16",
+            "slot_mapping_ptr": "*i64",
+            "cache_ptr": "*bf16",
+        }
+        write_compiled = triton_compile(
+            ASTSource(
+                _pascal_indexer_k_cache_write_kernel,
+                signature=signature_for(
+                    _pascal_indexer_k_cache_write_kernel, write_pointers
+                ),
+                constexprs={"HEAD_DIM": 128},
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 1},
+        )
+        assert ".target sm_61" in write_compiled.asm["ptx"]
+
+        logits_pointers = {
+            "q_ptr": "*bf16",
+            "weights_ptr": "*fp32",
+            "cache_ptr": "*bf16",
+            "block_table_ptr": "*i32",
+            "request_ids_ptr": "*i32",
+            "row_lens_ptr": "*i32",
+            "logits_ptr": "*fp32",
+        }
+        for num_heads in (4, 8):
+            compiled = triton_compile(
+                ASTSource(
+                    _pascal_indexer_logits_kernel,
+                    signature=signature_for(
+                        _pascal_indexer_logits_kernel, logits_pointers
+                    ),
+                    constexprs={
+                        "NUM_HEADS": num_heads,
+                        "HEAD_DIM": 128,
+                        "BLOCK_N": 16,
+                    },
+                ),
+                target=GPUTarget("cuda", 61, 32),
+                options={"num_warps": 4},
+            )
+            assert ".target sm_61" in compiled.asm["ptx"]
+            assert compiled.metadata.shared < 48 * 1024
+        """
+    )
+
+
 def test_ml5_pascal_wide_residual_compiles_sm61():
     """Fp16 activations and fp16/fp32 residual streams compile for sm61."""
     _run_fresh_python(
@@ -1169,6 +1337,357 @@ def test_ml5_pascal_sparse_mqa_fp16_numerics_interpreter():
         """,
         triton_interpret=True,
     )
+
+
+def test_ml5_pascal_indexer_logits_numerics_interpreter():
+    """Paged BF16 logits match a torch reference, including strided cache rows."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            _launch_pascal_indexer_logits,
+            write_pascal_indexer_k_cache,
+        )
+
+        torch.manual_seed(0)
+        block_size, head_dim, heads = 4, 128, 4
+        backing = torch.randn(4, block_size, head_dim + 5).to(torch.bfloat16)
+        cache = backing[:, :, :head_dim]
+        skipped = cache[0, 0].clone()
+        k_write = torch.randn(2, head_dim, dtype=torch.bfloat16)
+        write_pascal_indexer_k_cache(
+            k_write, cache, torch.tensor([-1, 3 * block_size + 2])
+        )
+        assert torch.equal(cache[0, 0], skipped)
+        assert torch.equal(cache[3, 2], k_write[1])
+
+        rows, width = 3, 9
+        q = torch.randn(rows, heads, head_dim, dtype=torch.bfloat16) * 0.2
+        weights = torch.randn(rows, heads, dtype=torch.float32) * 0.3
+        block_table = torch.tensor(
+            [[0, 1, 2], [2, 1, 0], [1, 0, 2]], dtype=torch.int32
+        )
+        request_ids = torch.tensor([0, 1, 2], dtype=torch.int32)
+        row_lens = torch.tensor([4, 9, 0], dtype=torch.int32)
+        logits = torch.empty(rows, width, dtype=torch.float32)
+        _launch_pascal_indexer_logits(
+            q,
+            weights,
+            cache,
+            block_table,
+            request_ids,
+            row_lens,
+            logits,
+        )
+
+        expected = torch.full_like(logits, -float("inf"))
+        for row in range(rows):
+            for position in range(int(row_lens[row])):
+                request = int(request_ids[row])
+                block = int(block_table[request, position // block_size])
+                key = cache[block, position % block_size].float()
+                dots = (q[row].float() * key).sum(dim=-1)
+                expected[row, position] = (
+                    weights[row] * torch.relu(dots)
+                ).sum()
+
+        finite = expected != -float("inf")
+        torch.testing.assert_close(
+            logits[finite], expected[finite], rtol=2e-5, atol=2e-5
+        )
+        assert torch.equal(logits[~finite], expected[~finite])
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_indexer_op_matches_torch_interpreter():
+    """Cache insert plus decode/prefill top-k match a torch reference."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        import vllm.models.mistral.mistral_large5.nvidia.pascal_indexer as pascal
+        from vllm.config import DeviceConfig, VllmConfig
+        from vllm.forward_context import set_forward_context
+        from vllm.v1.attention.backends.mla.indexer import (
+            DeepseekV32IndexerMetadata,
+            DeepseekV32IndexerPrefillChunkMetadata,
+            DeepseekV32IndexerPrefillMetadata,
+            DeepSeekV32IndexerDecodeMetadata,
+        )
+
+        torch.manual_seed(1)
+        block_size, head_dim, heads = 4, 128, 4
+        vllm_config = VllmConfig(device_config=DeviceConfig("cpu"))
+
+        def slot_for(block_table, request, position):
+            return (
+                int(block_table[request, position // block_size]) * block_size
+                + position % block_size
+            )
+
+        def reference_logits(cache, block_table, q, weights, request_ids, row_lens):
+            width = int(row_lens.max())
+            result = torch.full(
+                (q.shape[0], width), -float("inf"), dtype=torch.float32
+            )
+            for row in range(q.shape[0]):
+                for position in range(int(row_lens[row])):
+                    request = int(request_ids[row])
+                    block = int(block_table[request, position // block_size])
+                    key = cache[block, position % block_size].float()
+                    dots = (q[row].float() * key).sum(dim=-1)
+                    result[row, position] = (
+                        weights[row] * torch.relu(dots)
+                    ).sum()
+            return result
+
+        def reference_topk(cache, block_table, q, weights, request_ids, row_lens, topk):
+            logits = reference_logits(
+                cache, block_table, q, weights, request_ids, row_lens
+            )
+            result = torch.full((q.shape[0], topk), -1, dtype=torch.int32)
+            for row in range(q.shape[0]):
+                count = min(topk, int(row_lens[row]))
+                if count:
+                    indices = logits[row, : int(row_lens[row])].topk(count).indices
+                    result[row, :count] = indices.sort().values.to(torch.int32)
+            return result
+
+        def strided_cache(seed):
+            torch.manual_seed(seed)
+            backing = torch.randn(8, block_size, head_dim + 5).to(torch.bfloat16)
+            return backing[:, :, :head_dim]
+
+        # Native two-token speculative decode: seq_lens is [requests, next_n]
+        # while q/top-k rows are flattened request-major.
+        rows, topk, width = 4, 4, 6
+        cache = strided_cache(2)
+        cache.copy_(pascal.quantize_indexer_fp8(cache, 0.0, torch.bfloat16))
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        seq_lens = torch.tensor([[5, 6], [4, 5]], dtype=torch.int32)
+        q = torch.randn(rows, heads, head_dim, dtype=torch.bfloat16) * 0.2
+        k = torch.randn(rows, head_dim, dtype=torch.bfloat16) * 0.2
+        weights = torch.randn(rows, heads, dtype=torch.float32) * 0.2
+        positions = [4, 5, 3, 4]
+        requests = [0, 0, 1, 1]
+        slots = torch.tensor(
+            [
+                slot_for(block_table, request, position)
+                for request, position in zip(requests, positions)
+            ],
+            dtype=torch.int64,
+        )
+        decode = DeepSeekV32IndexerDecodeMetadata(
+            block_table=block_table,
+            seq_lens=seq_lens,
+            decode_lens=torch.tensor([2, 2], dtype=torch.int32),
+            requires_padding=False,
+            schedule_metadata=torch.empty(0, dtype=torch.int32),
+            write_max_decode_len=2,
+            query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        )
+        metadata = DeepseekV32IndexerMetadata(
+            seq_lens=torch.tensor([6, 5], dtype=torch.int32),
+            max_seq_len=width,
+            slot_mapping=slots,
+            num_decodes=2,
+            num_decode_tokens=rows,
+            num_prefills=0,
+            num_prefill_tokens=0,
+            decode=decode,
+        )
+        actual = torch.zeros(rows, topk, dtype=torch.int32)
+        with set_forward_context({"indexer": metadata}, vllm_config):
+            pascal.mistral_large5_pascal_sparse_attn_indexer(
+                torch.empty(rows, 1),
+                "indexer",
+                cache,
+                q,
+                k,
+                weights,
+                True,
+                0.0,
+                0.0,
+                topk,
+                head_dim,
+                width,
+                actual,
+            )
+        quantized_q = pascal.quantize_indexer_fp8(q, 0.0, torch.bfloat16)
+        quantized_k = pascal.quantize_indexer_fp8(k, 0.0, torch.bfloat16)
+        for row, slot in enumerate(slots.tolist()):
+            assert torch.equal(
+                cache[slot // block_size, slot % block_size], quantized_k[row]
+            )
+        expected = reference_topk(
+            cache,
+            block_table,
+            quantized_q,
+            weights,
+            torch.tensor(requests, dtype=torch.int32),
+            seq_lens.reshape(-1),
+            topk,
+        )
+        assert torch.equal(actual, expected)
+
+        # Two prefill requests in one packed chunk. Their row starts differ in
+        # the flattened metadata but top-k positions are request-local.
+        rows, topk, width = 4, 3, 5
+        cache = strided_cache(3)
+        block_table = torch.tensor([[4, 5], [6, 7]], dtype=torch.int32)
+        q = torch.randn(rows, heads, head_dim, dtype=torch.bfloat16) * 0.2
+        k = torch.randn(rows, head_dim, dtype=torch.bfloat16) * 0.2
+        weights = torch.randn(rows, heads, dtype=torch.float32) * 0.2
+        positions = [3, 4, 1, 2]
+        requests = [0, 0, 1, 1]
+        slots = torch.tensor(
+            [
+                slot_for(block_table, request, position)
+                for request, position in zip(requests, positions)
+            ],
+            dtype=torch.int64,
+        )
+        starts = torch.tensor([0, 0, 5, 5], dtype=torch.int32)
+        ends = torch.tensor([4, 5, 7, 8], dtype=torch.int32)
+        cu_seq_lens = torch.tensor([0, 5, 8], dtype=torch.int32)
+        chunk = DeepseekV32IndexerPrefillChunkMetadata(
+            block_table=block_table,
+            cu_seqlen_ks=starts,
+            cu_seqlen_ke=ends,
+            cu_seq_lens=cu_seq_lens,
+            token_to_seq=torch.tensor([0] * 5 + [1] * 3, dtype=torch.int32),
+            total_seq_lens=8,
+            max_seqlen_k=width,
+            token_start=0,
+            token_end=rows,
+            num_reqs=2,
+            local_cu_seq_lens=cu_seq_lens,
+            local_total_seq_lens=8,
+            max_local_total_seq_lens=8,
+        )
+        metadata = DeepseekV32IndexerMetadata(
+            seq_lens=torch.tensor([5, 3], dtype=torch.int32),
+            max_seq_len=width,
+            slot_mapping=slots,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_prefills=2,
+            num_prefill_tokens=rows,
+            prefill=DeepseekV32IndexerPrefillMetadata(chunks=[chunk]),
+        )
+        actual = torch.zeros(rows, topk, dtype=torch.int32)
+        with set_forward_context({"indexer": metadata}, vllm_config):
+            pascal.mistral_large5_pascal_sparse_attn_indexer(
+                torch.empty(rows, 1),
+                "indexer",
+                cache,
+                q,
+                k,
+                weights,
+                False,
+                0.0,
+                0.0,
+                topk,
+                head_dim,
+                width,
+                actual,
+            )
+        expected = reference_topk(
+            cache,
+            block_table,
+            q,
+            weights,
+            torch.tensor(requests, dtype=torch.int32),
+            ends - starts,
+            topk,
+        )
+        assert torch.equal(actual, expected)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_indexer_decode_row_metadata():
+    """Ragged native spec decode rows recover per-token lens and owners."""
+    from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+        _decode_row_metadata,
+    )
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepSeekV32IndexerDecodeMetadata,
+    )
+
+    empty_i32 = torch.empty(0, dtype=torch.int32)
+    flattened = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(3, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([[5], [2], [7]], dtype=torch.int32),
+        decode_lens=torch.ones(3, dtype=torch.int32),
+        requires_padding=False,
+        schedule_metadata=empty_i32,
+    )
+    request_ids, row_lens = _decode_row_metadata(flattened, 3, torch.device("cpu"))
+    assert torch.equal(request_ids, torch.tensor([0, 1, 2], dtype=torch.int32))
+    assert torch.equal(row_lens, torch.tensor([5, 2, 7], dtype=torch.int32))
+
+    uniform = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([[5, 6], [4, 5]], dtype=torch.int32),
+        decode_lens=torch.tensor([2, 2], dtype=torch.int32),
+        requires_padding=False,
+        schedule_metadata=empty_i32,
+        write_max_decode_len=2,
+    )
+    request_ids, row_lens = _decode_row_metadata(uniform, 4, torch.device("cpu"))
+    assert torch.equal(request_ids, torch.tensor([0, 0, 1, 1], dtype=torch.int32))
+    assert torch.equal(row_lens, torch.tensor([5, 6, 4, 5], dtype=torch.int32))
+
+    # The padded grid's first column starts max_decode_len tokens before the
+    # final position, but a one-token row must use its own causal length.
+    ragged = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([[5, 6], [3, 4]], dtype=torch.int32),
+        decode_lens=torch.tensor([1, 2], dtype=torch.int32),
+        requires_padding=True,
+        schedule_metadata=empty_i32,
+        write_max_decode_len=2,
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+    )
+    request_ids, row_lens = _decode_row_metadata(ragged, 4, torch.device("cpu"))
+    assert torch.equal(request_ids, torch.tensor([0, 1, 1, 0], dtype=torch.int32))
+    assert torch.equal(row_lens, torch.tensor([6, 3, 4, 0], dtype=torch.int32))
+
+    # A padded plain-decode batch has the same (rows, 1) seq_lens shape as a
+    # flattened batch, but its zero-length padding requests must not gain rows.
+    padded_plain = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([[25], [7]], dtype=torch.int32),
+        decode_lens=torch.tensor([1, 0], dtype=torch.int32),
+        requires_padding=True,
+        schedule_metadata=empty_i32,
+        write_max_decode_len=1,
+        query_start_loc=torch.tensor([0, 1, 1], dtype=torch.int32),
+    )
+    request_ids, row_lens = _decode_row_metadata(padded_plain, 2, torch.device("cpu"))
+    assert torch.equal(request_ids, torch.tensor([0, 0], dtype=torch.int32))
+    assert torch.equal(row_lens, torch.tensor([25, 0], dtype=torch.int32))
 
 
 def test_ml5_clamped_relu2_moe_activation_plumbing():
@@ -1940,6 +2459,10 @@ def test_ml5_sparse_mqa_kv_cache_default_by_capability(
     models_config.MistralLarge5ForCausalLMConfig.verify_and_update_config(cfg)
 
     assert cfg.cache_config.cache_dtype == expected_cache_dtype
+    assert (
+        "vllm::mistral_large5_pascal_sparse_attn_indexer"
+        in cfg.compilation_config.splitting_ops
+    )
 
 
 def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatch):
