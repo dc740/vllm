@@ -3116,6 +3116,337 @@ def test_ml5_pascal_w8a16_loads_through_layerwise_reload(
     assert (err <= scale_per_element * 0.5 + 1e-6).all()
 
 
+def _decode_mxfp4_reference(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """fp32 reference dequantization of packed MXFP4 weights with E8M0 scales."""
+    low = (weight & 0xF).to(torch.int32)
+    high = (weight >> 4).to(torch.int32)
+    magnitudes = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
+    )
+
+    def values(codes: torch.Tensor) -> torch.Tensor:
+        sign = torch.where((codes & 8) != 0, -1.0, 1.0)
+        return sign * magnitudes[codes & 7]
+
+    scale_f32 = torch.ldexp(
+        torch.ones_like(scales, dtype=torch.float32),
+        scales.to(torch.int32) - 127,
+    ).repeat_interleave(16, dim=2)
+    out = torch.empty(*weight.shape[:2], weight.shape[2] * 2, dtype=torch.float32)
+    out[:, :, 0::2] = values(low) * scale_f32
+    out[:, :, 1::2] = values(high) * scale_f32
+    return out
+
+
+def _align_block_size_reference(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+    expert_map: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Host model of `moe_align_block_size` for the CPU dispatch tests."""
+    flat = topk_ids.flatten()
+    sentinel = flat.numel()
+    rows_out: list[int] = []
+    expert_out: list[int] = []
+    total = 0
+    for expert in range(num_experts):
+        rows = [row for row in range(sentinel) if flat[row].item() == expert]
+        for start in range(0, len(rows), block_size):
+            block = rows[start : start + block_size]
+            rows_out.extend(block + [sentinel] * (block_size - len(block)))
+            mapped = expert if expert_map is None else expert_map[expert].item()
+            expert_out.append(mapped)
+            total += block_size
+    max_rows = sentinel + num_experts * (block_size - 1)
+    sorted_ids = torch.full((max_rows,), sentinel, dtype=torch.int32)
+    sorted_ids[: len(rows_out)] = torch.tensor(rows_out, dtype=torch.int32)
+    max_blocks = -(-max_rows // block_size)
+    expert_ids = torch.full((max_blocks,), -1, dtype=torch.int32)
+    expert_ids[: len(expert_out)] = torch.tensor(expert_out, dtype=torch.int32)
+    return sorted_ids, expert_ids, torch.tensor([total], dtype=torch.int32)
+
+
+def _mxfp4_moe_gemv_cpu_reference(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+) -> None:
+    """Host model of the sm61 grouped MXFP4 GEMV op contract."""
+    w32 = _decode_mxfp4_reference(weight, weight_scales)
+    x32 = x.float()
+    # `topk_weights` arrives route-major (tokens, top_k) or flat per route.
+    route_weights = None if topk_weights is None else topk_weights.reshape(-1)
+    for pos in range(int(num_tokens_post_padded.item())):
+        route = int(sorted_token_ids[pos])
+        expert = int(expert_ids[pos])
+        if expert < 0:
+            out[route].zero_()
+            continue
+        val = x32[route // input_row_div] @ w32[expert].T
+        if route_weights is not None:
+            val = val * route_weights[route].float()
+        out[route] = val.to(torch.float16)
+
+
+def _pascal_mxfp4_test_experts(
+    monkeypatch: pytest.MonkeyPatch,
+    local_experts: int = 2,
+    intermediate: int = 64,
+    hidden: int = 96,
+    scale_dtype: torch.dtype = torch.uint8,
+):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia import (
+        mxfp4_triton_experts as mx,
+    )
+
+    monkeypatch.setattr(mx.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(mx.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        mx.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_GEMV", "1")
+    moe_config = FusedMoEConfig(
+        num_experts=3,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=intermediate,
+        num_local_experts=local_experts,
+        num_logical_experts=3,
+        activation=MoEActivation.CLAMPED_RELU2_NO_MUL,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.float16,
+        activation_clamped_relu2_limit=16.0,
+    )
+    w1_scale = torch.randint(
+        122, 125, (local_experts, intermediate, hidden // 32), dtype=torch.uint8
+    ).to(scale_dtype)
+    w2_scale = torch.randint(
+        122, 125, (local_experts, hidden, intermediate // 32), dtype=torch.uint8
+    ).to(scale_dtype)
+    quant_config = mxfp4_w4a16_moe_quant_config(w1_scale=w1_scale, w2_scale=w2_scale)
+    return mx, mx.ClampedReLU2Mxfp4TritonExperts(moe_config, quant_config)
+
+
+def test_ml5_pascal_mxfp4_gemv_dispatch_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The sm61 grouped GEMV takes only fp16 decode shapes with linear scales."""
+    mx, experts = _pascal_mxfp4_test_experts(monkeypatch)
+    hidden, intermediate, local_experts = 96, 64, 2
+    w1 = torch.randint(
+        0, 256, (local_experts, intermediate, hidden // 2), dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (local_experts, hidden, intermediate // 2), dtype=torch.uint8
+    )
+    hidden_states = torch.randn(3, hidden, dtype=torch.float16)
+    topk_weights = torch.rand(3, 2, dtype=torch.float32)
+
+    assert experts._use_pascal_decode(hidden_states, w1, w2, topk_weights, None, None)
+
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_GEMV", "0")
+    assert not experts._use_pascal_decode(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_GEMV", "1")
+
+    # Larger batches stay on the tl.dot kernel, whose 16-row tile amortizes.
+    assert not experts._use_pascal_decode(
+        torch.randn(9, hidden, dtype=torch.float16), w1, w2, topk_weights, None, None
+    )
+    assert not experts._use_pascal_decode(
+        hidden_states.to(torch.bfloat16), w1, w2, topk_weights, None, None
+    )
+    assert not experts._use_pascal_decode(
+        hidden_states, w1, w2, topk_weights.half(), None, None
+    )
+    # Non-linear (CuTe MMA) scales must keep the Triton kernel.
+    _, cu_te_experts = _pascal_mxfp4_test_experts(
+        monkeypatch, scale_dtype=torch.float32
+    )
+    assert not cu_te_experts._use_pascal_decode(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+    monkeypatch.setattr(
+        mx.current_platform,
+        "is_device_capability_family",
+        lambda family: False,
+    )
+    assert not experts._use_pascal_decode(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+
+
+def test_ml5_pascal_mxfp4_gemv_apply_matches_reference(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The grouped-GEMV apply path feeds w1/w2 with the right route metadata."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2
+
+    mx, experts = _pascal_mxfp4_test_experts(monkeypatch)
+    local_experts, tokens, topk, intermediate, hidden = 2, 3, 2, 64, 96
+    w1 = torch.randint(
+        0, 256, (local_experts, intermediate, hidden // 2), dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (local_experts, hidden, intermediate // 2), dtype=torch.uint8
+    )
+    monkeypatch.setattr(mx, "moe_align_block_size", _align_block_size_reference)
+    monkeypatch.setattr(mx.ops, "mxfp4_moe_gemv", _mxfp4_moe_gemv_cpu_reference)
+    monkeypatch.setattr(
+        mx.ops,
+        "moe_sum",
+        lambda input, output, topk_ids=None, expert_map=None: output.copy_(
+            input.float().sum(dim=1).to(output.dtype)
+        ),
+    )
+
+    torch.manual_seed(5)
+    hidden_states = torch.randn(tokens, hidden, dtype=torch.float16)
+    topk_ids = torch.tensor([[0, 2], [1, 0], [2, 1]], dtype=torch.int32)
+    topk_weights = torch.rand(tokens, topk, dtype=torch.float32)
+    expert_map = torch.tensor([0, -1, 1], dtype=torch.int32)
+    output = torch.full((tokens, hidden), torch.nan, dtype=torch.float16)
+    workspace13 = torch.zeros((tokens, topk, hidden), dtype=torch.float16)
+    workspace2 = torch.zeros_like(workspace13)
+    experts.apply(
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
+        3,
+        expert_map,
+        None,
+        None,
+        workspace13,
+        workspace2,
+        None,
+        False,
+    )
+
+    w1_ref = _decode_mxfp4_reference(w1, experts.w1_scale)
+    w2_ref = _decode_mxfp4_reference(w2, experts.w2_scale)
+    reference_acc = torch.zeros(tokens, hidden, dtype=torch.float32)
+    for token in range(tokens):
+        for slot in range(topk):
+            local_expert = expert_map[topk_ids[token, slot]].item()
+            if local_expert < 0:
+                continue
+            gemm1 = (hidden_states[token].float() @ w1_ref[local_expert].T).to(
+                torch.float16
+            )
+            activated = clamped_relu2(gemm1, 16.0)
+            gemm2 = (activated.float() @ w2_ref[local_expert].T).to(torch.float16)
+            contribution = (gemm2.float() * topk_weights[token, slot]).to(torch.float16)
+            reference_acc[token] += contribution.float()
+    reference = reference_acc.to(torch.float16)
+    torch.testing.assert_close(output, reference, rtol=2e-3, atol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_ml5_pascal_mxfp4_moe_gemv_matches_fp32_reference():
+    """The sm61 grouped MXFP4 GEMV reproduces decode matmuls in fp32."""
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda")
+    topk = 2
+    E, N, K = 5, 34, 64
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    packed = torch.randint(0, 256, (E, N, K // 2), generator=gen, dtype=torch.uint8)
+    scales = torch.randint(122, 127, (E, N, K // 32), generator=gen, dtype=torch.uint8)
+    # E8M0 code zero is the 2**-127 subnormal scale.
+    scales[1, 0, 0] = 0
+    w32 = _decode_mxfp4_reference(packed, scales)
+    packed_dev, scales_dev = packed.to(device), scales.to(device)
+
+    for batch in (1, 2, 8):
+        rows = batch * topk
+        x = torch.randn(batch, K, generator=gen, dtype=torch.float32)
+        x[:, ::17] *= 8.0
+        x = x.half().to(device)
+        for routing in ("distinct", "single_expert"):
+            if routing == "distinct":
+                experts = torch.arange(rows, dtype=torch.int32) % E
+            else:
+                experts = torch.full((rows,), E - 1, dtype=torch.int32)
+            order = torch.argsort(experts)
+            sorted_ids = order.to(torch.int32).to(device)
+            expert_ids = experts[order].to(device)
+            num_post = torch.tensor([rows], dtype=torch.int32, device=device)
+            weights = torch.rand(rows, generator=gen, dtype=torch.float32).to(device)
+            for use_weights in (False, True):
+                out = torch.empty(rows, N, dtype=torch.half, device=device)
+                ops.mxfp4_moe_gemv(
+                    out,
+                    x,
+                    packed_dev,
+                    scales_dev,
+                    sorted_ids,
+                    expert_ids,
+                    num_post,
+                    weights if use_weights else None,
+                    topk,
+                )
+                expected = torch.empty(rows, N, dtype=torch.float32)
+                for pos in range(rows):
+                    route = int(sorted_ids[pos].item())
+                    val = (
+                        x[route // topk].float().cpu()
+                        @ w32[int(expert_ids[pos].item())].T
+                    )
+                    if use_weights:
+                        val = val * weights[route].item()
+                    expected[route] = val
+                assert torch.isfinite(out).all()
+                torch.testing.assert_close(
+                    out.float().cpu(), expected, rtol=2e-2, atol=2e-2
+                )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_pascal_fp16_gemv_fp32_output_matches_fp32_reference():
+    """The fp32-output fp16 GEMV keeps the fp32 accumulation of the fp16 path."""
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    N, K = 34, 64
+    weight = torch.randn(N, K, generator=gen, dtype=torch.float16).to(device)
+    for batch in (1, 2, 8):
+        x = torch.randn(batch, K, generator=gen, dtype=torch.float16).to(device)
+        out_half = torch.empty(batch, N, dtype=torch.half, device=device)
+        out_f32 = torch.empty(batch, N, dtype=torch.float32, device=device)
+        ops.fp16_gemv(out_half, x, weight)
+        ops.fp16_gemv(out_f32, x, weight)
+        expected = x.float().cpu() @ weight.float().cpu().T
+        torch.testing.assert_close(out_f32.cpu(), expected, rtol=1e-4, atol=1e-3)
+        torch.testing.assert_close(
+            out_half.float().cpu(), expected, rtol=2e-3, atol=2e-2
+        )
+
+
 def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
     from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (

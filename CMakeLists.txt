@@ -1716,6 +1716,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "csrc/attention/paged_attention_v2.cu"
       "csrc/pascal/w8a16_gemm.cu"
       "csrc/pascal/w8a16_moe_gemv.cu"
+      "csrc/pascal/mxfp4_moe_gemv.cu"
       "csrc/pascal/w8a8_prefill_gemm.cu"
       "csrc/pascal/w8a8_moe_prefill_gemm.cu"
       "csrc/pascal/fp16_gemv.cu"

@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -16,6 +17,7 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import _pascal_fp16_gemv_available
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
@@ -51,6 +53,35 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+def _pascal_fp16_gemv_f32(
+    flat: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    """fp32 logits via the sm61 fp16 GEMV, or None when the shape does not fit.
+
+    The head weight stays fp16 in HBM; the kernel accumulates in fp32 and
+    widens only the store, streaming the weight at the P40 bandwidth roofline
+    where cuBLAS's M<=8 fp16-in/fp32-out GEMM reaches roughly half of it.
+    """
+    if not _pascal_fp16_gemv_available():
+        return None
+    if (
+        flat.dtype != torch.float16
+        or weight.dtype != torch.float16
+        or weight.dim() != 2
+        or flat.shape[-1] != weight.shape[1]
+        or not 1 <= flat.shape[0] <= 8
+        or flat.shape[-1] % 8 != 0
+        or not flat.is_contiguous()
+        or not weight.is_contiguous()
+    ):
+        return None
+    logits = torch.empty(
+        flat.shape[0], weight.shape[0], dtype=torch.float32, device=flat.device
+    )
+    ops.fp16_gemv(logits, flat, weight)
+    return logits
 
 
 # --8<-- [start:logits_processor]
@@ -171,7 +202,9 @@ class LogitsProcessor(PluggableLayer):
             # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
             # other platforms fall back to the cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
+            logits = _pascal_fp16_gemv_f32(flat, lm_head.weight)
+            if logits is None:
+                logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
             return logits.reshape(*hidden_states.shape[:-1], -1)
