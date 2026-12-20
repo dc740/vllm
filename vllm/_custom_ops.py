@@ -2677,11 +2677,26 @@ def paged_attention_v1(
     blocksparse_head_sliding_step: int = 0,
 ) -> None:
     torch.ops._pascal_C.paged_attention_v1(
-        out, query, key_cache, value_cache, num_kv_heads, scale, block_tables,
-        seq_lens, block_size, max_seq_len, alibi_slopes, kv_cache_dtype,
-        k_scale, v_scale, tp_rank, blocksparse_local_blocks,
-        blocksparse_vert_stride, blocksparse_block_size,
-        blocksparse_head_sliding_step)
+        out,
+        query,
+        key_cache,
+        value_cache,
+        num_kv_heads,
+        scale,
+        block_tables,
+        seq_lens,
+        block_size,
+        max_seq_len,
+        alibi_slopes,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+        tp_rank,
+        blocksparse_local_blocks,
+        blocksparse_vert_stride,
+        blocksparse_block_size,
+        blocksparse_head_sliding_step,
+    )
 
 
 def paged_attention_v2(
@@ -2709,11 +2724,29 @@ def paged_attention_v2(
     blocksparse_head_sliding_step: int = 0,
 ) -> None:
     torch.ops._pascal_C.paged_attention_v2(
-        out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,
-        num_kv_heads, scale, block_tables, seq_lens, block_size, max_seq_len,
-        alibi_slopes, kv_cache_dtype, k_scale, v_scale, tp_rank,
-        blocksparse_local_blocks, blocksparse_vert_stride,
-        blocksparse_block_size, blocksparse_head_sliding_step)
+        out,
+        exp_sums,
+        max_logits,
+        tmp_out,
+        query,
+        key_cache,
+        value_cache,
+        num_kv_heads,
+        scale,
+        block_tables,
+        seq_lens,
+        block_size,
+        max_seq_len,
+        alibi_slopes,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+        tp_rank,
+        blocksparse_local_blocks,
+        blocksparse_vert_stride,
+        blocksparse_block_size,
+        blocksparse_head_sliding_step,
+    )
 
 
 def w8a16_gemm(
@@ -2811,12 +2844,53 @@ def pascal_gdn_decode(
     value_heads: int,
 ) -> None:
     torch.ops._pascal_C.pascal_gdn_decode(
-        out, mixed_qkv, a, b, A_log, dt_bias, state, ssm_state_indices,
-        key_heads, value_heads)
+        out,
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        ssm_state_indices,
+        key_heads,
+        value_heads,
+    )
 
 
 def pascal_gdn_decode_available() -> bool:
     return hasattr(torch.ops._pascal_C, "pascal_gdn_decode")
+
+
+def pascal_gdp_decode(
+    out: torch.Tensor,
+    mixed_qkv: torch.Tensor,
+    decay_logits: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    heads: int,
+    num_householder: int,
+    decay_lower_bound: float | None,
+) -> None:
+    torch.ops._pascal_C.pascal_gdp_decode(
+        out,
+        mixed_qkv,
+        decay_logits,
+        beta_logits,
+        A_log,
+        dt_bias,
+        state,
+        ssm_state_indices,
+        heads,
+        num_householder,
+        decay_lower_bound,
+    )
+
+
+def pascal_gdp_decode_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_gdp_decode")
 
 
 def pascal_qsa_sparse_attention(
@@ -2835,8 +2909,18 @@ def pascal_qsa_sparse_attention(
     if softmax_scale is None:
         softmax_scale = query.shape[-1] ** -0.5
     torch.ops._pascal_C.pascal_qsa_sparse_attention(
-        out, query, key_cache, value_cache, indices, block_table, token_to_req,
-        output_gate, chunks, q_tile, softmax_scale)
+        out,
+        query,
+        key_cache,
+        value_cache,
+        indices,
+        block_table,
+        token_to_req,
+        output_gate,
+        chunks,
+        q_tile,
+        softmax_scale,
+    )
 
 
 def pascal_qsa_sparse_attention_available() -> bool:

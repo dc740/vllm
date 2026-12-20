@@ -9,8 +9,9 @@ void paged_attention_v1(
     int64_t max_seq_len, const std::optional<torch::Tensor>& alibi_slopes,
     const std::string& kv_cache_dtype, torch::Tensor& k_scale,
     torch::Tensor& v_scale, const int64_t tp_rank,
-    const int64_t blocksparse_local_blocks, const int64_t blocksparse_vert_stride,
-    const int64_t blocksparse_block_size, const int64_t blocksparse_head_sliding_step);
+    const int64_t blocksparse_local_blocks,
+    const int64_t blocksparse_vert_stride, const int64_t blocksparse_block_size,
+    const int64_t blocksparse_head_sliding_step);
 
 void paged_attention_v2(
     torch::Tensor& out, torch::Tensor& exp_sums, torch::Tensor& max_logits,
@@ -20,8 +21,9 @@ void paged_attention_v2(
     int64_t max_seq_len, const std::optional<torch::Tensor>& alibi_slopes,
     const std::string& kv_cache_dtype, torch::Tensor& k_scale,
     torch::Tensor& v_scale, const int64_t tp_rank,
-    const int64_t blocksparse_local_blocks, const int64_t blocksparse_vert_stride,
-    const int64_t blocksparse_block_size, const int64_t blocksparse_head_sliding_step);
+    const int64_t blocksparse_local_blocks,
+    const int64_t blocksparse_vert_stride, const int64_t blocksparse_block_size,
+    const int64_t blocksparse_head_sliding_step);
 
 // W8A16 dequantize GEMM: out[B,N] fp32 = x[B,kpad] fp16 @ (int8 weight
 // [N,kpad] * fp32 scales [N,kpad/group])^T. group_size 0 = one scale per row,
@@ -34,10 +36,9 @@ void w8a16_gemm(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
 // indexed by the original flat route id; input_row_div converts that route id
 // to an x row (topk for the gate/up GEMM, one for the down GEMM). If
 // topk_weights is present, output rows are multiplied by the flat route weight.
-void w8a16_moe_gemv(torch::Tensor& out, torch::Tensor& x,
-                    torch::Tensor& weight, torch::Tensor& weight_scales,
-                    torch::Tensor& sorted_token_ids,
-                    torch::Tensor& expert_ids,
+void w8a16_moe_gemv(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
+                    torch::Tensor& weight_scales,
+                    torch::Tensor& sorted_token_ids, torch::Tensor& expert_ids,
                     torch::Tensor& num_tokens_post_padded,
                     const std::optional<torch::Tensor>& topk_weights,
                     int64_t input_row_div, int64_t group_size,
@@ -58,8 +59,7 @@ void w8a8_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
 // out rows are flat route ids (token*topk + k); input_row_div maps a route
 // id to an x row. topk_weights is an optional flat per-route multiplier.
 void w8a8_moe_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
-                           torch::Tensor& weight,
-                           torch::Tensor& weight_scales,
+                           torch::Tensor& weight, torch::Tensor& weight_scales,
                            torch::Tensor& sorted_token_ids,
                            torch::Tensor& expert_ids,
                            torch::Tensor& num_tokens_post_padded,
@@ -78,17 +78,27 @@ void fp16_gemv(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight);
 // state [slots, value_heads, 128, 128] fp32/fp16 updated in place,
 // ssm_state_indices int32 [B] device-side slot ids (<=0 marks padding).
 void pascal_gdn_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
-                       torch::Tensor& a, torch::Tensor& b,
-                       torch::Tensor& A_log, torch::Tensor& dt_bias,
-                       torch::Tensor& state,
+                       torch::Tensor& a, torch::Tensor& b, torch::Tensor& A_log,
+                       torch::Tensor& dt_bias, torch::Tensor& state,
                        torch::Tensor& ssm_state_indices, int64_t key_heads,
                        int64_t value_heads);
 
+// ML5 Gated DeltaProduct decode: out [B, heads, 64], packed q/k/v rows with
+// three Householder updates, fp32 state [slots, heads, 64, 128].
+void pascal_gdp_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
+                       torch::Tensor& decay_logits, torch::Tensor& beta_logits,
+                       torch::Tensor& A_log, torch::Tensor& dt_bias,
+                       torch::Tensor& state, torch::Tensor& ssm_state_indices,
+                       int64_t heads, int64_t num_householder,
+                       std::optional<double> decay_lower_bound);
+
 // Batched fp16 QSA sparse attention over paged K/V. indices is packed as
 // [rows, selection_width + 1], with the final column the valid-entry count.
-void pascal_qsa_sparse_attention(
-    torch::Tensor& out, torch::Tensor& query, torch::Tensor& key_cache,
-    torch::Tensor& value_cache, torch::Tensor& indices,
-    torch::Tensor& block_table, torch::Tensor& token_to_req,
-    torch::Tensor& output_gate, int64_t chunks, int64_t q_tile,
-    double softmax_scale);
+void pascal_qsa_sparse_attention(torch::Tensor& out, torch::Tensor& query,
+                                 torch::Tensor& key_cache,
+                                 torch::Tensor& value_cache,
+                                 torch::Tensor& indices,
+                                 torch::Tensor& block_table,
+                                 torch::Tensor& token_to_req,
+                                 torch::Tensor& output_gate, int64_t chunks,
+                                 int64_t q_tile, double softmax_scale);

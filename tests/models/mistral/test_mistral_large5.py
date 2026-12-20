@@ -866,22 +866,15 @@ def test_ml5_pascal_indexer_disables_full_cudagraphs(
     )
 
 
-@pytest.mark.parametrize("capability", [61, 70])
-def test_ml5_fused_gdn_decode_prep_large_batch_capability(
-    monkeypatch: pytest.MonkeyPatch, capability: int
+def test_ml5_fused_gdn_decode_prep_large_batch_supported(
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """Pre-sm70 keeps only the small-batch GEMV: the split-K GEMM's scoped
-    atomics do not compile for Pascal."""
+    """The sm61-safe two-phase split-K path keeps fused prep available for
+    large decode batches."""
     from vllm.config import CUDAGraphMode
-    from vllm.models.mistral.mistral_large5.nvidia import gdp, gdp_decode_prep
+    from vllm.models.mistral.mistral_large5.nvidia import gdp
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-    monkeypatch.setattr(gdp_decode_prep.current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        gdp_decode_prep.current_platform,
-        "has_device_capability",
-        lambda requested: capability >= requested,
-    )
     monkeypatch.setattr(
         gdp,
         "get_forward_context",
@@ -890,7 +883,7 @@ def test_ml5_fused_gdn_decode_prep_large_batch_capability(
     layer = SimpleNamespace(
         num_spec=0,
         conv_kernel_size=4,
-        cake_windows={1},
+        decode_prep_windows={1},
         local_v_heads=24,
         num_householder=3,
         w_decay_beta=object(),
@@ -909,7 +902,385 @@ def test_ml5_fused_gdn_decode_prep_large_batch_capability(
         return gdp.MistralGDPAttention._use_fused_decode_prep(layer, metadata)
 
     assert uses_fused(24)
-    assert uses_fused(25) == (capability >= 70)
+    assert uses_fused(25)
+    assert uses_fused(32768)
+
+
+def test_ml5_gdn_decode_prep_gemv_numerics_interpreter():
+    """The small-batch fused prep path matches conv1d_update plus the
+    decay/beta projection on CPU tensors."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+            gdn_decode_prep,
+        )
+
+        torch.manual_seed(0)
+        batch, dim, hidden_size, heads, updates = 3, 128, 64, 2, 3
+        rows = heads * (1 + updates)
+        mixed = (torch.randn(batch, dim) * 0.25).half()
+        conv_state = (torch.randn(8, dim, 3) * 0.25).half()
+        conv_weight = (torch.randn(dim, 4) * 0.25).half()
+        hidden = (torch.randn(batch, hidden_size) * 0.25).half()
+        weight = (torch.randn(rows, hidden_size) * 0.25).half()
+        state_indices = torch.tensor([3, 0, 5], dtype=torch.int32)
+
+        expected_qkv = mixed.clone()
+        expected_state = conv_state.clone()
+        for row, slot in enumerate(state_indices.tolist()):
+            if slot == 0:
+                continue
+            taps = expected_state[slot].clone()
+            expected_state[slot, :, 0] = taps[:, 1]
+            expected_state[slot, :, 1] = taps[:, 2]
+            expected_state[slot, :, 2] = mixed[row]
+            acc = (
+                taps[:, 0].float() * conv_weight[:, 0].float()
+                + taps[:, 1].float() * conv_weight[:, 1].float()
+                + taps[:, 2].float() * conv_weight[:, 2].float()
+                + mixed[row].float() * conv_weight[:, 3].float()
+            )
+            expected_qkv[row] = (acc / (1 + torch.exp(-acc))).half()
+        projection = (hidden.float() @ weight.float().T).half()
+        expected_decay = projection[:, :heads]
+        expected_beta = projection[:, heads:].view(batch, heads, updates)
+
+        actual_qkv = mixed.clone()
+        actual_state = conv_state.clone()
+        decay, beta = gdn_decode_prep(
+            actual_qkv,
+            actual_state,
+            conv_weight,
+            state_indices,
+            hidden,
+            weight,
+            heads,
+            updates,
+            0,
+        )
+        torch.testing.assert_close(
+            actual_qkv, expected_qkv, atol=2e-3, rtol=2e-3
+        )
+        torch.testing.assert_close(
+            actual_state, expected_state, atol=0, rtol=0
+        )
+        torch.testing.assert_close(decay, expected_decay, atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(beta, expected_beta, atol=2e-3, rtol=2e-3)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_gdn_decode_prep_reduce_numerics_interpreter():
+    """The sm61 split-K reduction sums partials and preserves beta's
+    update-major output layout."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+            _gdn_decode_prep_reduce_kernel,
+        )
+
+        torch.manual_seed(0)
+        tokens, heads, updates, block_m, split_k = 20, 2, 3, 16, 4
+        rows = heads * (1 + updates)
+        block_n = 8
+        tiles = 2
+        partials = torch.randn(tiles, split_k, block_m, block_n)
+        out = torch.empty(tokens, rows, dtype=torch.float16)
+        expected = torch.zeros_like(out)
+        for tile in range(tiles):
+            for local_token in range(block_m):
+                token = tile * block_m + local_token
+                if token >= tokens:
+                    continue
+                total = partials[tile, :, local_token].sum(0)
+                for row in range(rows):
+                    column = (
+                        row
+                        if row < heads
+                        else heads
+                        + (row - heads) % updates * heads
+                        + (row - heads) // updates
+                    )
+                    expected[token, column] = total[row].half()
+
+        _gdn_decode_prep_reduce_kernel[(tiles,)](
+            partials,
+            out,
+            tokens,
+            HEADS=heads,
+            UPDATES=updates,
+            SPLIT_K=split_k,
+            SPLIT_KV=False,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+        )
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_gdn_decode_prep_large_batch_compiles_sm61():
+    """The two-phase split-K decode-prep fits Pascal shared memory."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+            _gdn_decode_prep_gemm_kernel,
+            _gdn_decode_prep_reduce_kernel,
+        )
+
+        signature = {}
+        pointer_types = {
+            "x_ptr": "*fp16",
+            "conv_state_ptr": "*fp16",
+            "conv_weight_ptr": "*fp16",
+            "state_indices_ptr": "*i32",
+            "query_start_loc_ptr": "*i32",
+            "num_accepted_tokens_ptr": "*i32",
+            "hidden_ptr": "*fp16",
+            "weight_ptr": "*fp16",
+            "out_ptr": "*fp16",
+            "k_out_ptr": "*fp16",
+            "v_out_ptr": "*fp16",
+            "partials_ptr": "*fp32",
+            "semaphores_ptr": "*i32",
+        }
+        for param in _gdn_decode_prep_gemm_kernel.params:
+            if param.is_constexpr:
+                signature[param.name] = "constexpr"
+            else:
+                signature[param.name] = pointer_types.get(param.name, "i32")
+        compiled = triton_compile(
+            ASTSource(
+                _gdn_decode_prep_gemm_kernel,
+                signature=signature,
+                constexprs={
+                    "DIM": 16896,
+                    "K": 3072,
+                    "HEADS": 24,
+                    "UPDATES": 3,
+                    "BLOCK_C": 1024,
+                    "BLOCK_M": 16,
+                    "BLOCK_N": 128,
+                    "NUM_K_BLOCKS": 3,
+                    "SPLIT_K": 16,
+                    "EVEN_K": True,
+                    "IS_SPEC": False,
+                    "LAUNCH_PDL": False,
+                    "SPLIT_KV": False,
+                    "K_HEADS": 0,
+                    "K_HEAD_DIM": 0,
+                    "V_HEAD_DIM": 0,
+                    "SEPARATE_SPLIT_K_REDUCTION": True,
+                    "BLOCK_K": 64,
+                    "NUM_STAGES": 1,
+                },
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 4, "num_stages": 1, "maxnreg": 96},
+        )
+        assert ".target sm_61" in compiled.asm["ptx"]
+        assert compiled.metadata.shared < 48 * 1024
+
+        reduce_signature = {
+            "partials_ptr": "*fp32",
+            "out_ptr": "*fp16",
+            "num_tokens": "i32",
+            "HEADS": "constexpr",
+            "UPDATES": "constexpr",
+            "SPLIT_K": "constexpr",
+            "SPLIT_KV": "constexpr",
+            "BLOCK_M": "constexpr",
+            "BLOCK_N": "constexpr",
+        }
+        reduced = triton_compile(
+            ASTSource(
+                _gdn_decode_prep_reduce_kernel,
+                signature=reduce_signature,
+                constexprs={
+                    "HEADS": 24,
+                    "UPDATES": 3,
+                    "SPLIT_K": 16,
+                    "SPLIT_KV": False,
+                    "BLOCK_M": 16,
+                    "BLOCK_N": 128,
+                },
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 4},
+        )
+        assert ".target sm_61" in reduced.asm["ptx"]
+        assert reduced.metadata.shared < 48 * 1024
+        """
+    )
+
+
+def test_ml5_pascal_gdp_decode_dispatch_uses_packed_layout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The Pascal op gets ML5's packed Householder rows and the strided block
+    table column used by eager continuous batching."""
+    from vllm.models.mistral.mistral_large5.nvidia import gdp
+
+    batch, heads, updates = 3, 24, 3
+    qkv_dim = heads * 128 + heads * updates * (128 + 64)
+    mixed_qkv = torch.zeros(batch, qkv_dim, dtype=torch.float16)
+    decay = torch.zeros(batch, heads, dtype=torch.float16)
+    beta = torch.zeros(batch, heads, updates, dtype=torch.float16)
+    state = torch.zeros(8, heads, 64, 128)
+    output = torch.empty(batch, heads, 64, dtype=torch.float16)
+    slots = torch.tensor([[3, 90], [0, 91], [4, 92]], dtype=torch.int32)
+    calls: list[tuple[torch.Tensor, ...]] = []
+    monkeypatch.setattr(
+        gdp.ops,
+        "pascal_gdp_decode",
+        lambda *args: calls.append(args),
+    )
+    layer = SimpleNamespace(
+        use_pascal_gdp_decode=True,
+        kv_cache=(None, state),
+        A_log=torch.zeros(heads),
+        dt_bias=torch.zeros(heads),
+        decay_lower_bound=-20.0,
+        local_v_heads=heads,
+        num_householder=updates,
+    )
+
+    gdp.MistralGDPAttention._decode(
+        layer,
+        mixed_qkv,
+        decay,
+        beta,
+        slots[:, :1],
+        torch.arange(batch + 1, dtype=torch.int32),
+        None,
+        output,
+    )
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call[0] is output
+    assert call[1] is mixed_qkv
+    assert call[2] is decay
+    assert call[3] is beta
+    assert call[6] is state
+    assert call[7].stride(0) == 2
+    assert call[7].tolist() == [3, 0, 4]
+    assert call[8:] == (heads, updates, -20.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+def test_ml5_pascal_gdp_decode_matches_fp32_reference(
+    decay_lower_bound: float | None,
+):
+    """The CUDA recurrence matches the packed FLA semantics, including a
+    strided state-slot column and update-major beta logits."""
+    from vllm import _custom_ops as ops
+
+    if not ops.pascal_gdp_decode_available():
+        pytest.skip("Pascal extension is not in this build")
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    batch, heads, updates = 5, 24, 3
+    q_dim = heads * 128
+    k_dim = heads * updates * 128
+    v_dim = heads * updates * 64
+    mixed_qkv = (torch.randn(batch, q_dim + k_dim + v_dim, device=device) * 0.25).half()
+    decay = (torch.randn(batch, heads, device=device) * 0.5).half()
+    # Cake's update-major beta layout also exercises the strided op contract.
+    beta_logits = (
+        torch.randn(batch, updates, heads, device=device).transpose(1, 2) * 2
+    ).half()
+    A_log = torch.randn(heads, device=device) * 0.4
+    dt_bias = torch.randn(heads, device=device) * 0.5
+    state = torch.randn(8, heads, 64, 128, device=device) * 0.1
+    reference_state = state.clone()
+    block_table = torch.tensor(
+        [[3, 90], [0, 91], [4, 92], [2, 93], [7, 94]],
+        dtype=torch.int32,
+        device=device,
+    )
+    state_indices = block_table[:, 0]
+    reference_output = torch.zeros(batch, heads, 64, device=device)
+
+    q = mixed_qkv[:, :q_dim].view(batch, heads, 128).float()
+    k = mixed_qkv[:, q_dim : q_dim + k_dim].view(batch, heads, updates, 128).float()
+    v = mixed_qkv[:, q_dim + k_dim :].view(batch, heads, updates, 64).float()
+    q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6) * 128**-0.5
+    k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    log_decay = -A_log.exp() * torch.nn.functional.softplus(decay.float() + dt_bias)
+    if decay_lower_bound is not None:
+        log_decay = log_decay.clamp_min(decay_lower_bound)
+    alpha = log_decay.exp()
+    beta = beta_logits.float().sigmoid()
+    for row, slot in enumerate(state_indices.tolist()):
+        if slot <= 0:
+            continue
+        for head in range(heads):
+            h = reference_state[slot, head] * alpha[row, head]
+            for update in range(updates):
+                kv = (h * k[row, head, update]).sum(-1)
+                delta = (v[row, head, update] - kv) * beta[row, head, update]
+                h += delta[:, None] * k[row, head, update]
+            reference_state[slot, head] = h
+            reference_output[row, head] = (h * q[row, head]).sum(-1)
+
+    actual_state = state.clone()
+    actual_output = torch.empty(batch, heads, 64, dtype=torch.float16, device=device)
+    ops.pascal_gdp_decode(
+        actual_output,
+        mixed_qkv,
+        decay,
+        beta_logits,
+        A_log,
+        dt_bias,
+        actual_state,
+        state_indices,
+        heads,
+        updates,
+        decay_lower_bound,
+    )
+    torch.testing.assert_close(actual_state, reference_state, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(
+        actual_output,
+        reference_output.half(),
+        atol=1e-3,
+        rtol=1e-3,
+    )
 
 
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
