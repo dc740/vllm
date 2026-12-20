@@ -38,6 +38,13 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
   ops.impl("w8a16_moe_gemv", torch::kCUDA, &w8a16_moe_gemv);
 
   ops.def(
+      "mxfp4_moe_gemv(Tensor! out, Tensor x, Tensor weight, "
+      "Tensor weight_scales, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, Tensor? topk_weights, "
+      "int input_row_div) -> ()");
+  ops.impl("mxfp4_moe_gemv", torch::kCUDA, &mxfp4_moe_gemv);
+
+  ops.def(
       "w8a8_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
       "Tensor weight_scales, Tensor? bias) -> ()");
   ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);
@@ -59,7 +66,8 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
   ops.impl("pascal_gdn_decode", torch::kCUDA, &pascal_gdn_decode);
 
   ops.def(
-      "pascal_qsa_sparse_attention(Tensor! out, Tensor query, Tensor key_cache, "
+      "pascal_qsa_sparse_attention(Tensor! out, Tensor query, Tensor "
+      "key_cache, "
       "Tensor value_cache, Tensor indices, Tensor block_table, "
       "Tensor token_to_req, Tensor output_gate, int chunks, int q_tile, "
       "float softmax_scale) -> ()");

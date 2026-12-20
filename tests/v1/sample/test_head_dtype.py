@@ -170,6 +170,66 @@ def test_soft_cap_holds_one_logits_sized_tensor(default_vllm_config):
     assert peak < 1.5 * logits.nbytes
 
 
+def test_pascal_fp16_gemv_f32_head_dispatch(monkeypatch: pytest.MonkeyPatch):
+    """The sm61 fp16 GEMV serves the fp32 head only for the shapes it takes."""
+    from types import SimpleNamespace
+
+    import vllm.model_executor.layers.logits_processor as lp_mod
+    from vllm import _custom_ops as ops
+    from vllm.config.vllm import set_current_vllm_config
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], torch.dtype]] = []
+
+    def _cpu_gemv(out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor) -> None:
+        calls.append((tuple(x.shape), tuple(weight.shape), out.dtype))
+        out.copy_(x.float() @ weight.float().T)
+
+    monkeypatch.setattr(lp_mod, "_pascal_fp16_gemv_available", lambda: True)
+    monkeypatch.setattr(ops, "fp16_gemv", _cpu_gemv)
+
+    vocab_size, hidden_size = 32, 16
+    weight = torch.randn(vocab_size, hidden_size, dtype=torch.float16)
+    x = torch.randn(2, hidden_size, dtype=torch.float16)
+
+    logits = lp_mod._pascal_fp16_gemv_f32(x, weight)
+    assert logits is not None
+    assert logits.dtype == torch.float32
+    assert calls == [((2, hidden_size), (vocab_size, hidden_size), torch.float32)]
+    torch.testing.assert_close(logits, x.float() @ weight.float().T)
+
+    # Shapes and dtypes the compiled kernel does not take fall back to the
+    # generic fp32-head path.
+    assert lp_mod._pascal_fp16_gemv_f32(x, weight.to(torch.bfloat16)) is None
+    non_contiguous = torch.randn(hidden_size, vocab_size, dtype=torch.float16).t()
+    assert lp_mod._pascal_fp16_gemv_f32(x, non_contiguous) is None
+    assert lp_mod._pascal_fp16_gemv_f32(x[:0], weight) is None
+    assert (
+        lp_mod._pascal_fp16_gemv_f32(
+            torch.randn(9, hidden_size, dtype=torch.float16), weight
+        )
+        is None
+    )
+    assert (
+        lp_mod._pascal_fp16_gemv_f32(
+            x, torch.randn(vocab_size, hidden_size - 4, dtype=torch.float16)
+        )
+        is None
+    )
+
+    # The fp32 logits path routes through it end to end.
+    config = SimpleNamespace(model_config=SimpleNamespace(head_dtype=torch.float32))
+    with set_current_vllm_config(config):
+        lp = _build_processor(vocab_size)
+    lp.head_dtype = torch.float32
+    monkeypatch.setattr(lp_mod.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(lp_mod.current_platform, "device_type", "cpu")
+    logits = lp._get_logits(x, _fake_lm_head(weight), None)
+    assert logits is not None
+    assert logits.dtype == torch.float32
+    assert len(calls) == 2
+    torch.testing.assert_close(logits, x.float() @ weight.float().T)
+
+
 def test_fp32_head_rejects_quantized_lm_head(default_vllm_config):
     lp = _build_processor(64)
     lp.head_dtype = torch.float32
