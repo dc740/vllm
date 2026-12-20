@@ -2786,6 +2786,48 @@ def test_ml5_pascal_mxfp4_method_accepts_clamped_relu2_config(
     ) == (768, 4096)
 
 
+def test_ml5_lm_head_weight_stays_fp16(monkeypatch: pytest.MonkeyPatch):
+    """The untied head keeps the fp16 model dtype although logits compute in fp32.
+
+    `unemb_logits_in_fp32` sets `head_dtype` float32, but nothing may pin or
+    upcast the ParallelLMHead parameter itself: at vocab 262144 x 3072 an fp32
+    head costs 1.5 GiB more than fp16 on the pipeline stage holding it.
+    """
+    import vllm.model_executor.layers.vocab_parallel_embedding as vocab_mod
+    import vllm.model_executor.parameter as parameter_mod
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    for module in (vocab_mod, parameter_mod):
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_rank", lambda: 0, raising=False
+        )
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_world_size", lambda: 1, raising=False
+        )
+
+    qcfg = MistralModelOptMxfp4Mxfp8RoutedExpertsConfig.from_config(
+        {
+            "quant_method": "modelopt",
+            "quantization": {
+                "quant_algo": "MXFP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["*lm_head"],
+            },
+        }
+    )
+    with set_default_torch_dtype(torch.float16):
+        head = ParallelLMHead(96, 32, quant_config=qcfg, prefix="lm_head")
+    assert head.weight.dtype == torch.float16
+
+    # The consolidated checkpoint stores output.weight in BF16; loading it
+    # converts into the fp16 parameter rather than replacing it.
+    loaded = torch.randn(96, 32, dtype=torch.bfloat16)
+    head.weight.weight_loader(head.weight, loaded)
+    assert head.weight.dtype == torch.float16
+    assert torch.equal(head.weight[:96], loaded.to(torch.float16))
+
+
 def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
     from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (
