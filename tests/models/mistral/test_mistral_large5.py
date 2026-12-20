@@ -2828,6 +2828,256 @@ def test_ml5_lm_head_weight_stays_fp16(monkeypatch: pytest.MonkeyPatch):
     assert torch.equal(head.weight[:96], loaded.to(torch.float16))
 
 
+def test_ml5_pascal_w8a16_quantize_roundtrip():
+    """int8 groupwise quantization error stays within half a scale per element."""
+    from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+        dequantize_int8_groupwise,
+        quantize_int8_groupwise,
+    )
+
+    torch.manual_seed(0)
+    weight = torch.randn(64, 3072, dtype=torch.float16) * 0.02
+    weight[0].zero_()
+    weight_int8, scales = quantize_int8_groupwise(weight, 16)
+    assert weight_int8.dtype == torch.int8 and weight_int8.shape == weight.shape
+    assert scales.dtype == torch.float32 and scales.shape == (64, 192)
+
+    ref = dequantize_int8_groupwise(weight_int8, scales, 16)
+    err = (ref - weight.float()).abs()
+    scale_per_element = scales.repeat_interleave(16, dim=1)
+    # Round-to-nearest bounded by half a scale; zero rows quantize to zeros.
+    assert (err <= scale_per_element * 0.5 + 1e-6).all()
+    assert (weight_int8[0] == 0).all()
+
+
+def test_ml5_pascal_w8a16_kernel_numerics_interpreter():
+    """The int8 dequant GEMM reproduces dequant+matmul without a GPU."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+            dequantize_int8_groupwise,
+            quantize_int8_groupwise,
+            w8a16_gemm,
+        )
+
+        torch.manual_seed(0)
+        for rows, cols, tokens in ((96, 64, 3), (32, 32, 1), (128, 192, 16),
+                                   (64, 96, 33)):
+            weight = torch.randn(rows, cols, dtype=torch.float16) * 0.05
+            weight_int8, scales = quantize_int8_groupwise(weight, 16)
+            x = torch.randn(tokens, cols, dtype=torch.float16)
+            out = w8a16_gemm(x, weight_int8, scales, 16)
+            ref = x.float() @ dequantize_int8_groupwise(
+                weight_int8, scales, 16
+            ).t()
+            err = (out.float() - ref).abs().max().item()
+            assert err < 1e-2, (rows, cols, tokens, err)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_w8a16_compiles_sm61():
+    """The int8 dequant GEMM tile fits sm61 shared memory."""
+    _run_fresh_python(
+        r"""
+        import triton as real_triton
+        import triton.language as real_tl
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, compile as triton_compile
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+            _w8a16_gemm_kernel,
+            _w8a16_gemv_kernel,
+        )
+
+        def signature_of(kernel):
+            signature = {}
+            for param in kernel.params:
+                if param.is_constexpr:
+                    signature[param.name] = "constexpr"
+                elif param.name in ("a_ptr", "c_ptr"):
+                    signature[param.name] = "*fp16"
+                elif param.name == "b_ptr":
+                    signature[param.name] = "*i8"
+                elif param.name == "s_ptr":
+                    signature[param.name] = "*fp32"
+                elif param.name.startswith("stride"):
+                    signature[param.name] = "i64"
+                else:
+                    signature[param.name] = "i32"
+            return signature
+
+        for block_m, block_n, tokens in ((16, 32, 1), (16, 64, 8), (64, 64, 256)):
+            compiled = triton_compile(
+                ASTSource(
+                    _w8a16_gemm_kernel,
+                    signature=signature_of(_w8a16_gemm_kernel),
+                    constexprs={
+                        "GROUP_SIZE": 16,
+                        "BLOCK_M": block_m,
+                        "BLOCK_N": block_n,
+                        "BLOCK_K": 32,
+                    },
+                ),
+                target=GPUTarget("cuda", 61, 32),
+                options={"num_warps": 4, "num_stages": 2},
+            )
+            assert ".target sm_61" in compiled.asm["ptx"]
+            assert compiled.metadata.shared < 48 * 1024
+
+        # The single-token decode GEMV is the decode critical path.
+        compiled = triton_compile(
+            ASTSource(
+                _w8a16_gemv_kernel,
+                signature=signature_of(_w8a16_gemv_kernel),
+                constexprs={
+                    "GROUP_SIZE": 16,
+                    "BLOCK_N": 16,
+                    "BLOCK_K": 512,
+                },
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        assert ".target sm_61" in compiled.asm["ptx"]
+        assert compiled.metadata.shared < 48 * 1024
+        """
+    )
+
+
+def test_ml5_pascal_w8a16_gdn_dispatch_is_opt_in(monkeypatch: pytest.MonkeyPatch):
+    """GDN projections quantize only with the env opt-in on Pascal."""
+    from vllm.models.mistral.mistral_large5.nvidia import (
+        mxfp4_routed_experts as mre,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+        PascalW8A16GDNLinearMethod,
+    )
+
+    monkeypatch.setattr(mre.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        mre.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+
+    qcfg = MistralModelOptMxfp4Mxfp8RoutedExpertsConfig.from_config(
+        {
+            "quant_method": "modelopt",
+            "quantization": {
+                "quant_algo": "MXFP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["model.layers.4.self_attn.*", "*lm_head"],
+            },
+        }
+    )
+    fake_linear = object.__new__(LinearBase)
+    gdn_wqkv = "model.layers.4.self_attn.wqkv_gate"
+    gdn_o_proj = "model.layers.4.self_attn.o_proj"
+
+    monkeypatch.delenv("VLLM_PASCAL_W8A16_GDN", raising=False)
+    assert isinstance(
+        qcfg.get_quant_method(fake_linear, gdn_wqkv), UnquantizedLinearMethod
+    )
+
+    monkeypatch.setenv("VLLM_PASCAL_W8A16_GDN", "1")
+    assert isinstance(
+        qcfg.get_quant_method(fake_linear, gdn_wqkv), PascalW8A16GDNLinearMethod
+    )
+    assert isinstance(
+        qcfg.get_quant_method(fake_linear, gdn_o_proj), PascalW8A16GDNLinearMethod
+    )
+    # Other excluded modules of the block (conv1d-shaped or small) stay BF16.
+    assert isinstance(
+        qcfg.get_quant_method(fake_linear, "model.layers.4.self_attn.conv1d"),
+        UnquantizedLinearMethod,
+    )
+
+
+def test_ml5_pascal_w8a16_loads_through_layerwise_reload(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A real row-parallel layer loads fp16 and finishes as int8 plus scales."""
+    import vllm.model_executor.layers.linear as linear_mod
+    import vllm.model_executor.parameter as parameter_mod
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        record_metadata_for_reloading,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia import (
+        mxfp4_routed_experts as mre,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+        dequantize_int8_groupwise,
+    )
+
+    monkeypatch.setattr(mre.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        mre.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 60,
+    )
+    for module in (linear_mod, parameter_mod):
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_rank", lambda: 0, raising=False
+        )
+        monkeypatch.setattr(
+            module, "get_tensor_model_parallel_world_size", lambda: 1, raising=False
+        )
+    monkeypatch.setenv("VLLM_PASCAL_W8A16_GDN", "1")
+    qcfg = MistralModelOptMxfp4Mxfp8RoutedExpertsConfig.from_config(
+        {
+            "quant_method": "modelopt",
+            "quantization": {
+                "quant_algo": "MXFP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["model.layers.4.self_attn.*"],
+            },
+        }
+    )
+
+    layer = RowParallelLinear(
+        32,
+        64,
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=qcfg,
+        prefix="model.layers.4.self_attn.o_proj",
+    )
+    assert layer.weight.is_meta
+
+    record_metadata_for_reloading(layer)
+    torch.manual_seed(0)
+    loaded = torch.randn(64, 32, dtype=torch.float16) * 0.02
+    layer.weight.weight_loader(layer.weight, loaded)
+
+    assert layer.weight.dtype == torch.int8
+    assert layer.weight.shape == (64, 32)
+    assert layer.weight_scale.dtype == torch.float32
+    assert layer.weight_scale.shape == (64, 2)
+    ref = dequantize_int8_groupwise(layer.weight, layer.weight_scale, 16)
+    err = (ref - loaded.float()).abs()
+    scale_per_element = layer.weight_scale.repeat_interleave(16, dim=1)
+    assert (err <= scale_per_element * 0.5 + 1e-6).all()
+
+
 def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
     from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (

@@ -134,6 +134,7 @@ if TYPE_CHECKING:
     VLLM_PASCAL_GDN_DECODE: bool = True
     VLLM_PASCAL_MXFP4_MOE: bool = False
     VLLM_PASCAL_SPARSE_MQA: bool = False
+    VLLM_PASCAL_W8A16_GDN: bool = False
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -1274,6 +1275,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # numerics have been validated, not execution on Pascal hardware.
     "VLLM_PASCAL_SPARSE_MQA": lambda: (
         os.environ.get("VLLM_PASCAL_SPARSE_MQA", "0").strip().lower() in ("1", "true")
+    ),
+    # If set, quantize the BF16 GDN projections (wqkv_gate and o_proj) of
+    # linear-attention blocks to weight-only int8 with fp32 group scales on
+    # pre-sm70 CUDA. It is opt-in because end-to-end model quality has not
+    # been validated, only kernel numerics and speed on Pascal hardware.
+    "VLLM_PASCAL_W8A16_GDN": lambda: (
+        os.environ.get("VLLM_PASCAL_W8A16_GDN", "0").strip().lower() in ("1", "true")
     ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (

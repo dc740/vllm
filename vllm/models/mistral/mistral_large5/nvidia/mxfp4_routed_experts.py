@@ -49,6 +49,10 @@ from vllm.models.mistral.mistral_large5.nvidia.flashinfer_cutedsl_mxfp4_moe impo
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_triton_experts import (
     ClampedReLU2Mxfp4TritonExperts,
 )
+from vllm.models.mistral.mistral_large5.nvidia.w8a16_linear import (
+    PascalW8A16GDNLinearMethod,
+    _pascal_w8a16_gdn_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -662,6 +666,15 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
             return MistralMxfp4Mxfp8BF16MoEMethod(
                 moe=layer.moe_config, packed=self.packed_routed_experts
             )
+        # Unscaled GDN projections are the scaleless modules the BF16 fallback
+        # serves at full precision; only linear-attention blocks name them.
+        if (
+            isinstance(layer, LinearBase)
+            and _pascal_w8a16_gdn_enabled()
+            and self.is_layer_excluded(prefix)
+            and prefix.endswith((".wqkv_gate", ".o_proj"))
+        ):
+            return PascalW8A16GDNLinearMethod()
         return super().get_quant_method(layer, prefix)
 
 
