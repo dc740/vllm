@@ -132,6 +132,9 @@ if TYPE_CHECKING:
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_PASCAL_FORCE_TRITON_PREFILL: bool = False
     VLLM_PASCAL_GDN_DECODE: bool = True
+    VLLM_PASCAL_MXFP4_MOE: bool = False
+    VLLM_PASCAL_SPARSE_MQA: bool = False
+    VLLM_PASCAL_W8A16_GDN: bool = False
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -1261,6 +1264,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_PASCAL_GDN_DECODE", "1").strip().lower()
         not in ("0", "false")
     ),
+    # If set, enable the weight-only MXFP4 Triton routed-experts path on
+    # pre-sm70 CUDA. It is opt-in because it cannot execute on a GPU-less CI
+    # machine and must remain easy to disable if numerical issues appear.
+    "VLLM_PASCAL_MXFP4_MOE": lambda: (
+        os.environ.get("VLLM_PASCAL_MXFP4_MOE", "0").strip().lower() in ("1", "true")
+    ),
+    # If set, enable the Triton sparse-MQA attention backend on pre-sm70 CUDA.
+    # It is opt-in because only offline sm61 compilation and interpreter
+    # numerics have been validated, not execution on Pascal hardware.
+    "VLLM_PASCAL_SPARSE_MQA": lambda: (
+        os.environ.get("VLLM_PASCAL_SPARSE_MQA", "0").strip().lower() in ("1", "true")
+    ),
+    # If set, quantize the BF16 GDN projections (wqkv_gate and o_proj) of
+    # linear-attention blocks to weight-only int8 with fp32 group scales on
+    # pre-sm70 CUDA. It is opt-in because end-to-end model quality has not
+    # been validated, only kernel numerics and speed on Pascal hardware.
+    "VLLM_PASCAL_W8A16_GDN": lambda: (
+        os.environ.get("VLLM_PASCAL_W8A16_GDN", "0").strip().lower() in ("1", "true")
+    ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (
         os.environ.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0").strip().lower()
@@ -1325,10 +1347,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # On hardware without a native MXFP8 kernel (e.g. ROCm gfx942 / MI300), the
-    # MXFP8 emulation path dequantizes weights MXFP8->BF16 once at load time and
-    # runs as a BF16 checkpoint (no per-step dequant). Set to 0 to fall back to
-    # per-step dequant: keeps the 1-byte MXFP8 weights (~half the weight memory)
-    # at the cost of dequantizing every forward step (much slower). Default on.
+    # MXFP8 emulation path dequantizes weights to the layer dtype once at load
+    # time and runs as an unquantized checkpoint (no per-step dequant). Set to 0
+    # to fall back to per-step dequant: keeps the 1-byte MXFP8 weights (~half
+    # the weight memory) at the cost of dequantizing every forward step (much
+    # slower). Default on.
     "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD": lambda: (
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
