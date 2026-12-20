@@ -535,8 +535,9 @@ class MistralLarge5IndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
         cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
     ) -> AttentionCGSupport:
         if is_pascal_indexer_supported():
-            # Decode logits are sized to the changing maximum sequence length.
-            return AttentionCGSupport.NEVER
+            # FULL decode graphs pad their logits to max_model_len inside the
+            # capture; row_lens masks the columns beyond each request.
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
 

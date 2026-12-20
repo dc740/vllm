@@ -830,10 +830,10 @@ def test_ml5_pascal_indexer_uses_bf16_cache_row(monkeypatch: pytest.MonkeyPatch)
     assert indexer_cache_row(text) == (132, torch.uint8)
 
 
-def test_ml5_pascal_indexer_disables_full_cudagraphs(
+def test_ml5_pascal_indexer_cudagraph_support(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Dynamically sized decode logits cannot be frozen in a full CUDA graph."""
+    """Pascal supports padded plain-decode graphs, not multi-token spec rows."""
     from vllm.config import DeviceConfig, VllmConfig
     from vllm.models.mistral.mistral_large5.nvidia import pascal_indexer
     from vllm.models.mistral.mistral_large5.nvidia.indexer import (
@@ -852,7 +852,7 @@ def test_ml5_pascal_indexer_disables_full_cudagraphs(
     )
     assert (
         MistralLarge5IndexerMetadataBuilder.get_cudagraph_support(cfg, spec)
-        is AttentionCGSupport.NEVER
+        is AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
 
     monkeypatch.setattr(
@@ -862,7 +862,45 @@ def test_ml5_pascal_indexer_disables_full_cudagraphs(
     )
     assert (
         MistralLarge5IndexerMetadataBuilder.get_cudagraph_support(cfg, spec)
-        is not AttentionCGSupport.NEVER
+        is not AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
+
+
+def test_ml5_pascal_indexer_pads_decode_logits_only_for_full_capture():
+    """FULL capture freezes logits at max_model_len; eager keeps batch width."""
+    from vllm.config import CUDAGraphMode
+    from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+        _decode_logits_width,
+    )
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+
+    metadata = DeepseekV32IndexerMetadata(
+        seq_lens=torch.tensor([5, 0], dtype=torch.int32),
+        max_seq_len=5,
+        slot_mapping=torch.empty(0, dtype=torch.int64),
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_prefills=0,
+        num_prefill_tokens=0,
+    )
+    assert _decode_logits_width(metadata, 32, CUDAGraphMode.NONE) == 5
+    assert _decode_logits_width(metadata, 32, CUDAGraphMode.PIECEWISE) == 5
+    assert _decode_logits_width(metadata, 32, CUDAGraphMode.FULL) == 32
+
+
+def test_ml5_pascal_indexer_topk_masks_padded_logits_columns():
+    """A graph-width logits row selects only positions below its row length."""
+    from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+        _torch_topk_ascending,
+    )
+
+    logits = torch.full((2, 8), -float("inf"))
+    logits[0, :3] = torch.tensor([0.2, 0.8, 0.5])
+    row_lens = torch.tensor([3, 0], dtype=torch.int32)
+    topk = torch.empty(2, 4, dtype=torch.int32)
+    _torch_topk_ascending(logits, row_lens, topk, 4)
+    assert torch.equal(
+        topk, torch.tensor([[0, 1, 2, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     )
 
 
