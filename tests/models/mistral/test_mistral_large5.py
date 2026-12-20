@@ -809,6 +809,60 @@ def test_ml5_pascal_indexer_fp8_roundtrip():
         assert torch.equal(actual, expected)
 
 
+def test_ml5_pascal_indexer_fused_quantize_cache_interpreter():
+    """The fused quantize/insert kernel is bit-exact with the torch round-trip."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            quantize_indexer_fp8,
+            quantize_q_write_k_cache,
+        )
+
+        torch.manual_seed(3)
+        rows, heads, head_dim, block_size = 5, 4, 128, 4
+        for dtype in (torch.float16, torch.bfloat16):
+            q = torch.randn(rows, heads, head_dim, dtype=dtype) * torch.exp2(
+                torch.randint(-18, 8, (rows, heads, head_dim)).to(dtype)
+            )
+            k = torch.randn(rows, head_dim, dtype=dtype) * torch.exp2(
+                torch.randint(-18, 8, (rows, head_dim)).to(dtype)
+            )
+            q[0, 0].zero_()
+            k[0].zero_()
+            q[1, 0, 0] = 2**-24
+            k[1, 0] = 2**-24
+            cache = torch.zeros(6, block_size, head_dim, dtype=torch.bfloat16)
+            slots = torch.tensor([0, 5, -1, 13, 22], dtype=torch.int64)
+            weights = torch.randn(rows, heads, dtype=dtype)
+            actual_q, actual_weights = quantize_q_write_k_cache(
+                q, weights, 0.37, k, cache, slots, 1e-12, 1e-12
+            )
+            expected_q = quantize_indexer_fp8(q, 1e-12, torch.bfloat16)
+            expected_k = quantize_indexer_fp8(k, 1e-12, torch.bfloat16)
+            assert torch.equal(actual_q, expected_q)
+            assert torch.equal(actual_weights, weights.float() * 0.37)
+            for row, slot in enumerate(slots.tolist()):
+                if slot < 0:
+                    continue
+                assert torch.equal(
+                    cache[slot // block_size, slot % block_size], expected_k[row]
+                )
+            assert cache[2, 2].abs().sum() == 0
+        """,
+        triton_interpret=True,
+    )
+
+
 def test_ml5_pascal_indexer_uses_bf16_cache_row(monkeypatch: pytest.MonkeyPatch):
     from vllm.models.mistral.mistral_large5.nvidia import pascal_indexer
     from vllm.models.mistral.mistral_large5.nvidia.indexer import indexer_cache_row
@@ -1514,8 +1568,12 @@ def test_ml5_pascal_indexer_kernels_compile_sm61():
         wrapper.HAS_TRITON = True
 
         from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            _decode_row_metadata_kernel,
+            _fill_valid_topk_indices_kernel,
             _pascal_indexer_k_cache_write_kernel,
             _pascal_indexer_logits_kernel,
+            _pascal_indexer_quantize_cache_kernel,
+            _sort_topk_indices_kernel,
         )
 
         def signature_for(kernel, pointer_types):
@@ -1525,6 +1583,8 @@ def test_ml5_pascal_indexer_kernels_compile_sm61():
                     signature[param.name] = "constexpr"
                 elif param.name in pointer_types:
                     signature[param.name] = pointer_types[param.name]
+                elif param.name in {"weights_scale", "q_amax_floor", "k_amax_floor"}:
+                    signature[param.name] = "fp32"
                 else:
                     signature[param.name] = "i32"
             return signature
@@ -1566,7 +1626,9 @@ def test_ml5_pascal_indexer_kernels_compile_sm61():
                     constexprs={
                         "NUM_HEADS": num_heads,
                         "HEAD_DIM": 128,
-                        "BLOCK_N": 16,
+                        "BLOCK_N": 32,
+                        "TILES_PER_PROG": 4,
+                        "REQUEST_IS_ROW": num_heads == 8,
                     },
                 ),
                 target=GPUTarget("cuda", 61, 32),
@@ -1574,6 +1636,78 @@ def test_ml5_pascal_indexer_kernels_compile_sm61():
             )
             assert ".target sm_61" in compiled.asm["ptx"]
             assert compiled.metadata.shared < 48 * 1024
+
+        quantize_pointers = {
+            "q_ptr": "*fp16",
+            "q_out_ptr": "*bf16",
+            "weights_ptr": "*fp16",
+            "weights_out_ptr": "*fp32",
+            "k_ptr": "*fp16",
+            "slot_mapping_ptr": "*i64",
+            "cache_ptr": "*bf16",
+        }
+        quantize_compiled = triton_compile(
+            ASTSource(
+                _pascal_indexer_quantize_cache_kernel,
+                signature=signature_for(
+                    _pascal_indexer_quantize_cache_kernel, quantize_pointers
+                ),
+                constexprs={"NUM_HEADS": 8, "HEAD_DIM": 128},
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 1},
+        )
+        assert ".target sm_61" in quantize_compiled.asm["ptx"]
+        assert quantize_compiled.metadata.shared < 48 * 1024
+
+        fill_compiled = triton_compile(
+            ASTSource(
+                _fill_valid_topk_indices_kernel,
+                signature=signature_for(
+                    _fill_valid_topk_indices_kernel,
+                    {"indices_ptr": "*i32", "row_lens_ptr": "*i32"},
+                ),
+                constexprs={"TOPK_POW2": 2048},
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 8},
+        )
+        assert ".target sm_61" in fill_compiled.asm["ptx"]
+        assert fill_compiled.metadata.shared < 48 * 1024
+
+        sort_compiled = triton_compile(
+            ASTSource(
+                _sort_topk_indices_kernel,
+                signature=signature_for(
+                    _sort_topk_indices_kernel,
+                    {"indices_ptr": "*i32", "row_lens_ptr": "*i32"},
+                ),
+                constexprs={"TOPK_POW2": 2048},
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 8},
+        )
+        assert ".target sm_61" in sort_compiled.asm["ptx"]
+        assert sort_compiled.metadata.shared < 48 * 1024
+
+        metadata_compiled = triton_compile(
+            ASTSource(
+                _decode_row_metadata_kernel,
+                signature=signature_for(
+                    _decode_row_metadata_kernel,
+                    {
+                        "decode_lens_ptr": "*i32",
+                        "seq_lens_ptr": "*i32",
+                        "request_ids_ptr": "*i32",
+                        "row_lens_ptr": "*i32",
+                    },
+                ),
+                constexprs={},
+            ),
+            target=GPUTarget("cuda", 61, 32),
+            options={"num_warps": 1},
+        )
+        assert ".target sm_61" in metadata_compiled.asm["ptx"]
         """
     )
 
@@ -1787,7 +1921,7 @@ def test_ml5_pascal_indexer_logits_numerics_interpreter():
         )
         request_ids = torch.tensor([0, 1, 2], dtype=torch.int32)
         row_lens = torch.tensor([4, 9, 0], dtype=torch.int32)
-        logits = torch.empty(rows, width, dtype=torch.float32)
+        logits = torch.full((rows, width), 777.0, dtype=torch.float32)
         _launch_pascal_indexer_logits(
             q,
             weights,
@@ -1813,7 +1947,174 @@ def test_ml5_pascal_indexer_logits_numerics_interpreter():
         torch.testing.assert_close(
             logits[finite], expected[finite], rtol=2e-5, atol=2e-5
         )
-        assert torch.equal(logits[~finite], expected[~finite])
+        assert torch.equal(logits[~finite], torch.full_like(logits[~finite], 777.0))
+
+        row_major_logits = torch.full((rows, width), 777.0, dtype=torch.float32)
+        wrong_request_ids = torch.tensor([2, 0, 1], dtype=torch.int32)
+        _launch_pascal_indexer_logits(
+            q,
+            weights,
+            cache,
+            block_table,
+            wrong_request_ids,
+            row_lens,
+            row_major_logits,
+            request_is_row=True,
+        )
+        torch.testing.assert_close(row_major_logits, logits, rtol=0.0, atol=0.0)
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_indexer_randomized_topk_interpreter():
+    """100 randomized non-tie cases match torch top-k indices exactly."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            _score_topk_rows,
+            quantize_indexer_fp8,
+        )
+
+        def reference_topk(cache, block_table, q, weights, request_ids, row_lens, topk):
+            result = torch.full((q.shape[0], topk), -1, dtype=torch.int32)
+            block_size = cache.shape[1]
+            for row in range(q.shape[0]):
+                row_len = int(row_lens[row])
+                scores = []
+                for position in range(row_len):
+                    request = int(request_ids[row])
+                    block = int(block_table[request, position // block_size])
+                    key = cache[block, position % block_size].float()
+                    dots = (q[row].float() * key).sum(dim=-1)
+                    scores.append((weights[row] * torch.relu(dots)).sum())
+                count = min(topk, row_len)
+                if count:
+                    indices = torch.tensor(scores).topk(count).indices.sort().values
+                    result[row, :count] = indices.to(torch.int32)
+            return result
+
+        torch.manual_seed(123)
+        head_dim, heads, block_size, topk = 128, 4, 4, 8
+        for case in range(100):
+            rows = 1 + case % 3
+            width = 1 + (case * 7) % 65
+            pages = (width + block_size - 1) // block_size
+            num_blocks = max(2, pages)
+            cache = torch.randn(num_blocks, block_size, head_dim).abs().bfloat16()
+            cache.copy_(quantize_indexer_fp8(cache, 0.0, torch.bfloat16))
+            q = torch.randn(rows, heads, head_dim).abs().bfloat16() * 0.3
+            q.copy_(quantize_indexer_fp8(q, 0.0, torch.bfloat16))
+            weights = torch.randn(rows, heads) * 0.4
+            block_table = torch.stack(
+                [
+                    torch.randperm(num_blocks, dtype=torch.int32)[:pages]
+                    for _ in range(rows)
+                ]
+            )
+            request_ids = torch.arange(rows, dtype=torch.int32)
+            row_lens = torch.tensor(
+                [(case + row * 11) % (width + 1) for row in range(rows)],
+                dtype=torch.int32,
+            )
+            actual = torch.zeros(rows, topk, dtype=torch.int32)
+            _score_topk_rows(
+                q,
+                weights,
+                cache,
+                block_table,
+                request_ids,
+                row_lens,
+                width,
+                actual,
+                topk,
+            )
+            expected = reference_topk(
+                cache, block_table, q, weights, request_ids, row_lens, topk
+            )
+            assert torch.equal(actual, expected), f"case {case}"
+        """,
+        triton_interpret=True,
+    )
+
+
+def test_ml5_pascal_indexer_metadata_and_sort_interpreter():
+    """Decode ownership rows and ascending top-k compaction match references."""
+    _run_fresh_python(
+        r"""
+        import torch
+        import triton as real_triton
+        import triton.language as real_tl
+
+        import vllm.triton_utils as wrapper
+
+        wrapper.triton = real_triton
+        wrapper.tl = real_tl
+        wrapper.HAS_TRITON = True
+
+        from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+            _decode_row_metadata_kernel,
+            _fill_valid_topk_indices_kernel,
+            _sort_topk_indices,
+        )
+
+        decode_lens = torch.tensor([1, 2], dtype=torch.int32)
+        seq_lens = torch.tensor([[5, 6], [3, 4]], dtype=torch.int32)
+        request_ids = torch.empty(4, dtype=torch.int32)
+        row_lens = torch.empty(4, dtype=torch.int32)
+        _decode_row_metadata_kernel[(4,)](
+            decode_lens,
+            seq_lens,
+            seq_lens.stride(0),
+            seq_lens.shape[1],
+            2,
+            request_ids,
+            row_lens,
+            num_warps=1,
+        )
+        assert torch.equal(request_ids, torch.tensor([0, 1, 1, 0], dtype=torch.int32))
+        assert torch.equal(row_lens, torch.tensor([6, 3, 4, 0], dtype=torch.int32))
+
+        fill_lens = torch.tensor([3, 0], dtype=torch.int32)
+        filled = torch.zeros(2, 5, dtype=torch.int32)
+        _fill_valid_topk_indices_kernel[(2,)](
+            filled,
+            filled.stride(0),
+            fill_lens,
+            5,
+            TOPK_POW2=8,
+            num_warps=1,
+        )
+        assert torch.equal(
+            filled,
+            torch.tensor(
+                [[0, 1, 2, -1, -1], [-1, -1, -1, -1, -1]], dtype=torch.int32
+            ),
+        )
+
+        indices = torch.tensor(
+            [[7, 3, 5, 0, 2, 6, 1, 4], [8, 1, 7, 2, 6, 3, 5, 4]],
+            dtype=torch.int32,
+        )
+        lens = torch.tensor([9, 9], dtype=torch.int32)
+        _sort_topk_indices(indices, lens, 8)
+        assert torch.equal(
+            indices,
+            torch.tensor(
+                [[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 7, 8]],
+                dtype=torch.int32,
+            ),
+        )
         """,
         triton_interpret=True,
     )
@@ -1933,6 +2234,7 @@ def test_ml5_pascal_indexer_op_matches_torch_interpreter():
                 q,
                 k,
                 weights,
+                0.37,
                 True,
                 0.0,
                 0.0,
@@ -1951,7 +2253,7 @@ def test_ml5_pascal_indexer_op_matches_torch_interpreter():
             cache,
             block_table,
             quantized_q,
-            weights,
+            weights * 0.37,
             torch.tensor(requests, dtype=torch.int32),
             seq_lens.reshape(-1),
             topk,
@@ -2012,6 +2314,7 @@ def test_ml5_pascal_indexer_op_matches_torch_interpreter():
                 q,
                 k,
                 weights,
+                1.0,
                 False,
                 0.0,
                 0.0,

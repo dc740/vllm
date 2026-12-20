@@ -676,6 +676,7 @@ class MistralLarge5Indexer(nn.Module):
                 vllm_config.model_config.max_model_len,
                 topk_indices_buffer,
                 self.is_fp8,
+                self.weights_scale,
                 self.q_amax_floor,
                 self.k_amax_floor,
             )
@@ -707,7 +708,8 @@ class MistralLarge5Indexer(nn.Module):
             # The FP8 round-trip stays inside the split custom op: inductor's
             # Triton FP8 casts do not compile on Pascal.
             k = self.k_norm(k)
-            weights = weights.float() * self.weights_scale
+            if not self.is_fp8:
+                weights = weights.float() * self.weights_scale
             return self.indexer_op(hidden_states, q, k, weights)
 
         if self.use_fused_fp8:
