@@ -279,6 +279,67 @@ def test_m3_target_allocates_embedding_on_required_stage(
     assert isinstance(target.embed_tokens, nn.Embedding) is expected
 
 
+@pytest.mark.parametrize(
+    "rank,method,expected",
+    [
+        (0, "mtp", True),
+        (1, "mtp", False),
+        (2, "mtp", True),
+        (2, None, False),
+    ],
+)
+def test_ml5_target_allocates_embedding_on_required_stage(
+    monkeypatch, rank, method, expected
+):
+    from vllm.config.compilation import CompilationConfig, CompilationMode
+    from vllm.models.mistral.mistral_large5.nvidia import model
+    from vllm.transformers_utils.configs.mistral import MistralLarge5Config
+
+    hf_config = MistralLarge5Config(
+        vocab_size=VOCAB,
+        hidden_size=HIDDEN,
+        num_hidden_layers=0,
+        layer_types=[],
+        ffn_layer_types=[],
+        num_residual_streams=1,
+        rms_norm_eps=1e-5,
+    )
+    speculative_config = (
+        None
+        if method is None
+        else fake_speculative_config(
+            method=method,
+            draft_model_config=SimpleNamespace(may_use_target_embed=True),
+        )
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf_config),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            use_sequence_parallel_moe=False,
+        ),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        quant_config=None,
+        speculative_config=speculative_config,
+    )
+    pp = lambda: SimpleNamespace(
+        world_size=3, is_first_rank=rank == 0, is_last_rank=rank == 2
+    )
+    monkeypatch.setattr(model, "get_pp_group", pp)
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", pp)
+    monkeypatch.setattr(model, "VocabParallelEmbedding", lambda *_, **kw: _embed())
+    monkeypatch.setattr(model, "make_layers", lambda *_, **kw: (0, 0, nn.ModuleList()))
+    monkeypatch.setattr(model, "RMSNorm", lambda *_, **kw: nn.Identity())
+
+    target = model.MistralLarge5Model(vllm_config=config)
+    assert isinstance(target.embed_tokens, nn.Embedding) is expected
+
+
 @pytest.mark.parametrize("initial_embed", [False, True])
 def test_m3_weight_transfer_updates_embedding_ownership(
     monkeypatch, make_m3_draft, initial_embed
