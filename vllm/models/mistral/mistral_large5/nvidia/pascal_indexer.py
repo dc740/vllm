@@ -15,7 +15,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -302,6 +302,17 @@ def _score_topk_rows(
         )
 
 
+def _decode_logits_width(
+    metadata: DeepseekV32IndexerMetadata,
+    max_model_len: int,
+    cudagraph_runtime_mode: CUDAGraphMode,
+) -> int:
+    """Decode logits width; FULL graphs freeze it at the model maximum."""
+    if cudagraph_runtime_mode == CUDAGraphMode.FULL:
+        return max_model_len
+    return min(max_model_len, max(1, metadata.max_seq_len))
+
+
 def _prefill_request_ids(chunk) -> torch.Tensor:
     assert chunk.local_cu_seq_lens is not None
     request_ids = (
@@ -426,7 +437,11 @@ def mistral_large5_pascal_sparse_attn_indexer(
         request_ids, row_lens = _decode_row_metadata(
             metadata.decode, rows, hidden_states.device
         )
-        width = min(max_model_len, max(1, metadata.max_seq_len))
+        width = _decode_logits_width(
+            metadata,
+            max_model_len,
+            forward_context.cudagraph_runtime_mode,
+        )
         _score_topk_rows(
             q[:rows],
             weights[:rows],
