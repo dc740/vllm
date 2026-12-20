@@ -1217,13 +1217,13 @@ def test_ml5_pascal_indexer_kernels_compile_sm61():
                     constexprs={
                         "NUM_HEADS": num_heads,
                         "HEAD_DIM": 128,
-                        "BLOCK_N": 16,
+                        "BLOCK_N": 32,
                         "TILES_PER_PROG": 4,
                         "REQUEST_IS_ROW": num_heads == 8,
                     },
                 ),
                 target=GPUTarget("cuda", 61, 32),
-                options={"num_warps": 8},
+                options={"num_warps": 4},
             )
             assert ".target sm_61" in compiled.asm["ptx"]
             assert compiled.metadata.shared < 48 * 1024

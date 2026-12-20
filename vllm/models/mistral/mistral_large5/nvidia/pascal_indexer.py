@@ -33,7 +33,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 _FP8_E4M3_MAX = 448.0
-_LOGITS_BLOCK_N = 16
+_LOGITS_BLOCK_N = 32
 _LOGITS_TILES_PER_PROG = 4
 
 
@@ -231,7 +231,6 @@ def _pascal_indexer_logits_kernel(
     TILES_PER_PROG: tl.constexpr,
     REQUEST_IS_ROW: tl.constexpr,
 ) -> None:
-    NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
     flat_id = tl.program_id(0)
     tile_program = flat_id % num_tile_programs
     row = (flat_id // num_tile_programs).to(tl.int64)
@@ -242,22 +241,9 @@ def _pascal_indexer_logits_kernel(
 
     request = row if REQUEST_IS_ROW else tl.load(request_ids_ptr + row).to(tl.int64)
     dim_offsets = tl.arange(0, HEAD_DIM)
-    head_offsets = tl.arange(0, NUM_HEADS_PADDED)
-    valid_heads = head_offsets < NUM_HEADS
-    query = tl.load(
-        q_ptr + row * q_s0 + head_offsets[None, :] * q_s1 + dim_offsets[:, None],
-        mask=valid_heads[None, :],
-        other=0.0,
-    )
-    query = query.to(tl.float32)
-    weights = tl.load(
-        weights_ptr + row * weights_s0 + head_offsets,
-        mask=valid_heads,
-        other=0.0,
-    ).to(tl.float32)
     key_offsets_in_tile = tl.arange(0, BLOCK_N)
     last_tile = tl.minimum(first_tile + TILES_PER_PROG, tl.cdiv(row_len, BLOCK_N))
-    for tile in tl.range(first_tile, last_tile, num_stages=2):
+    for tile in tl.range(first_tile, last_tile, num_stages=1):
         key_offsets = tile * BLOCK_N + key_offsets_in_tile
         valid = key_offsets < row_len
         page_offsets = key_offsets // cache_block_size
@@ -272,15 +258,15 @@ def _pascal_indexer_logits_kernel(
             cache_ptr + cache_bases[:, None] + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
-        )
-        head_scores = tl.dot(
-            keys.to(tl.float32),
-            query,
-            out_dtype=tl.float32,
-            input_precision="ieee",
-        )
-        head_scores = tl.where(valid_heads[None, :], tl.maximum(head_scores, 0.0), 0.0)
-        scores = tl.sum(head_scores * weights[None, :], axis=1)
+        ).to(tl.float32)
+        scores = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for head in tl.static_range(NUM_HEADS):
+            query = tl.load(q_ptr + row * q_s0 + head * q_s1 + dim_offsets).to(
+                tl.float32
+            )
+            dot = tl.sum(keys * query[None, :], axis=1)
+            weight = tl.load(weights_ptr + row * weights_s0 + head).to(tl.float32)
+            scores += weight * tl.maximum(dot, 0.0)
         tl.store(
             logits_ptr + row * logits_stride + key_offsets,
             scores,
@@ -406,7 +392,7 @@ def _launch_pascal_indexer_logits(
         BLOCK_N=_LOGITS_BLOCK_N,
         TILES_PER_PROG=_LOGITS_TILES_PER_PROG,
         REQUEST_IS_ROW=request_is_row,
-        num_warps=8,
+        num_warps=4,
     )
 
 
