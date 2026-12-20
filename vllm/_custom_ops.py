@@ -2885,6 +2885,38 @@ def pascal_gdn_decode_available() -> bool:
     return hasattr(torch.ops._pascal_C, "pascal_gdn_decode")
 
 
+def pascal_gdp_decode(
+    out: torch.Tensor,
+    mixed_qkv: torch.Tensor,
+    decay_logits: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    heads: int,
+    num_householder: int,
+    decay_lower_bound: float | None,
+) -> None:
+    torch.ops._pascal_C.pascal_gdp_decode(
+        out,
+        mixed_qkv,
+        decay_logits,
+        beta_logits,
+        A_log,
+        dt_bias,
+        state,
+        ssm_state_indices,
+        heads,
+        num_householder,
+        decay_lower_bound,
+    )
+
+
+def pascal_gdp_decode_available() -> bool:
+    return hasattr(torch.ops._pascal_C, "pascal_gdp_decode")
+
+
 def pascal_qsa_sparse_attention(
     out: torch.Tensor,
     query: torch.Tensor,

@@ -17,6 +17,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.config.model import ModelDType
@@ -54,7 +55,6 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
-    gdn_decode_prep_supports_batch,
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
@@ -718,6 +718,35 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             for width in {1, 1 + self.num_spec}
             if self._cake_supports_windows(width)
         }
+        # The pre-sm70 CUDA kernel runs ordinary decode windows only. Speculative
+        # windows keep the FLA path's snapshot semantics.
+        self.use_pascal_gdp_decode = False
+        if (
+            envs.VLLM_PASCAL_GDN_DECODE
+            and current_platform.is_cuda()
+            and not current_platform.is_rocm()
+        ):
+            capability = current_platform.get_device_capability()
+            if (
+                capability is not None
+                and capability.major < 7
+                and self.get_state_dtype()[1] == torch.float32
+                and self.head_k_dim == 128
+                and self.head_v_dim == 64
+                and self.local_k_heads == self.local_v_heads
+                and self.num_householder == 3
+            ):
+                self.use_pascal_gdp_decode = ops.pascal_gdp_decode_available()
+                if self.use_pascal_gdp_decode:
+                    logger.info_once("Using the Pascal CUDA kernel for GDP decode.")
+                else:
+                    logger.info_once(
+                        "Pascal GDP decode kernel unavailable in this build; "
+                        "using the Triton recurrent decode."
+                    )
+        self.decode_prep_windows = set(self.cake_windows)
+        if self.use_pascal_gdp_decode:
+            self.decode_prep_windows.add(1)
         self.vllm_config = vllm_config
         self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
             vllm_config, self.prefills_in_cudnn
@@ -1106,16 +1135,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             or not (metadata.num_decodes or metadata.num_spec_decodes)
         ):
             return False
-        num_tokens = (
-            metadata.num_spec_decode_tokens
-            if metadata.num_spec_decodes
-            else metadata.num_decodes
-        )
         return (
             self.conv_kernel_size == 4
-            and (1 + self.num_spec) in self.cake_windows
+            and (1 + self.num_spec) in self.decode_prep_windows
             and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
-            and gdn_decode_prep_supports_batch(num_tokens)
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT
         )
@@ -1366,10 +1389,34 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
         update-major k and v instead of `mixed_qkv`; `window_slots` are the
         windows' `cake_window_slots`."""
+        ssm_state = self.kv_cache[1]
+        if (
+            self.use_pascal_gdp_decode
+            and state_indices.shape[1] == 1
+            and mixed_qkv.dtype in (torch.float16, torch.bfloat16)
+            and decay.dtype == beta_logits.dtype == output.dtype
+            and decay.dtype == mixed_qkv.dtype
+            and decay.stride(1) == 1
+            and ssm_state.dtype == torch.float32
+            and output.is_contiguous()
+        ):
+            ops.pascal_gdp_decode(
+                output,
+                mixed_qkv,
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                state_indices[:, 0],
+                self.local_v_heads,
+                self.num_householder,
+                self.decay_lower_bound,
+            )
+            return
         q, k, v = self._split_qkv(mixed_qkv)
         if kv_out is not None:
             k, v = kv_out[0].transpose(1, 2), kv_out[1].transpose(1, 2)
-        ssm_state = self.kv_cache[1]
         if (
             state_indices.shape[1] in self.cake_windows
             and mixed_qkv.shape[0] == state_indices.numel()

@@ -66,6 +66,13 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
   ops.impl("pascal_gdn_decode", torch::kCUDA, &pascal_gdn_decode);
 
   ops.def(
+      "pascal_gdp_decode(Tensor! out, Tensor mixed_qkv, Tensor decay_logits, "
+      "Tensor beta_logits, Tensor A_log, Tensor dt_bias, Tensor! state, "
+      "Tensor ssm_state_indices, int heads, int num_householder, "
+      "float? decay_lower_bound=None) -> ()");
+  ops.impl("pascal_gdp_decode", torch::kCUDA, &pascal_gdp_decode);
+
+  ops.def(
       "pascal_qsa_sparse_attention(Tensor! out, Tensor query, Tensor "
       "key_cache, "
       "Tensor value_cache, Tensor indices, Tensor block_table, "

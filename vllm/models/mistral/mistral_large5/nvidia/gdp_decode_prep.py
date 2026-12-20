@@ -5,7 +5,8 @@ DeltaNet decode and speculative-verify steps.
 
 Runs the projection as:
 - CUDA-core GEMV per (token, row) up to `_MAX_GEMV_BATCH` tokens;
-- pipelined split-K tensor-core GEMM above `_MAX_GEMV_BATCH`.
+- pipelined split-K GEMM above `_MAX_GEMV_BATCH`, reduced by scoped atomics
+  on sm70+ and by a second deterministic kernel on earlier CUDA GPUs.
 """
 
 import torch
@@ -26,14 +27,6 @@ _GEMM_MAX_REGISTERS = 96
 # tile N if a rank ever needs more than 128 decay+beta logits.
 MAX_NUM_LOGITS = 128
 NUM_SEMAPHORES = 1024
-
-
-def gdn_decode_prep_supports_batch(num_tokens: int) -> bool:
-    """Whether `gdn_decode_prep` has a kernel for this decode batch size."""
-    if num_tokens <= _MAX_GEMV_BATCH:
-        return True
-    # The large-batch split-K reduction uses scoped atomics, added in sm70.
-    return not current_platform.is_cuda() or current_platform.has_device_capability(70)
 
 
 @triton.jit
@@ -374,6 +367,7 @@ def _gdn_decode_prep_gemm_kernel(
     K_HEADS: tl.constexpr,
     K_HEAD_DIM: tl.constexpr,
     V_HEAD_DIM: tl.constexpr,
+    SEPARATE_SPLIT_K_REDUCTION: tl.constexpr,
     BLOCK_K: tl.constexpr = _GEMM_BLOCK_K,
     NUM_STAGES: tl.constexpr = _GEMM_NUM_STAGES,
 ) -> None:
@@ -459,6 +453,8 @@ def _gdn_decode_prep_gemm_kernel(
         + rows[None, :]
     )
     tl.store(tile_partials + split * BLOCK_M * BLOCK_N, acc, out_mask)
+    if SEPARATE_SPLIT_K_REDUCTION:
+        return
     tl.debug_barrier()
     arrived = tl.atomic_add(semaphores_ptr + tile, 1, sem="acq_rel")
     if arrived == SPLIT_K - 1:
@@ -472,6 +468,51 @@ def _gdn_decode_prep_gemm_kernel(
             )
         tl.store(out_ptrs, acc, out_mask)
         tl.store(semaphores_ptr + tile, 0)
+
+
+@triton.jit(do_not_specialize=("num_tokens",))
+def _gdn_decode_prep_reduce_kernel(
+    partials_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    num_tokens: tl.tensor,
+    HEADS: tl.constexpr,
+    UPDATES: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    SPLIT_KV: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """Second sm61-safe phase of split-K: sum one token tile's partials."""
+    tile = tl.program_id(0)
+    num_rows: tl.constexpr = HEADS * (1 + UPDATES)
+    tokens = tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    token_mask = tokens < num_tokens
+    rows = tl.arange(0, BLOCK_N)
+    row_mask = rows < num_rows
+    local = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + rows[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for split in tl.static_range(SPLIT_K):
+        acc += tl.load(
+            partials_ptr
+            + tile * SPLIT_K * BLOCK_M * BLOCK_N
+            + split * BLOCK_M * BLOCK_N
+            + local,
+            token_mask[:, None] & row_mask[None, :],
+            0.0,
+        )
+    tl.store(
+        out_ptr
+        + _out_offsets(
+            tokens[:, None].to(tl.int64),
+            rows[None, :],
+            num_tokens,
+            HEADS,
+            UPDATES,
+            SPLIT_KV,
+        ),
+        acc,
+        token_mask[:, None] & row_mask[None, :],
+    )
 
 
 def _split_decay_beta(
@@ -636,33 +677,46 @@ def gdn_decode_prep(
         )
         return _split_decay_beta(out, num_heads, num_householder, split_kv)
 
-    block_m, split_k, block_c = (16, 16, 1024) if num_tokens <= 512 else (32, 5, 2048)
+    if num_tokens <= 512:
+        block_m, split_k, block_c = 16, 16, 1024
+    else:
+        block_m, split_k, block_c = 32, 5, 2048
+    separate_split_k_reduction = (
+        current_platform.is_cuda() and not current_platform.has_device_capability(70)
+    )
+    block_k = 64 if separate_split_k_reduction else _GEMM_BLOCK_K
     num_conv_blocks = triton.cdiv(dim, block_c)
     num_tiles = triton.cdiv(num_tokens, block_m)
-    num_chunks = triton.cdiv(hidden, _GEMM_BLOCK_K)
+    num_chunks = triton.cdiv(hidden, block_k)
     split_k = min(split_k, num_chunks)
     num_k_blocks = triton.cdiv(num_chunks, split_k)
     block_n = max(16, triton.next_power_of_2(num_rows))
     num_gemm_programs = num_tiles * split_k
+    # Pascal cannot allocate the three-stage GEMM pipeline's shared memory.
+    num_stages = 1 if separate_split_k_reduction else _GEMM_NUM_STAGES
     partials = out
     if split_k > 1:
-        if semaphores is None:
-            semaphores = current_workspace_manager().get_persistent(
-                "gdn_decode_prep_semaphores",
-                (NUM_SEMAPHORES,),
-                torch.int32,
-                zero_init=True,
-            )
-        assert (
-            semaphores.shape == (NUM_SEMAPHORES,)
-            and semaphores.dtype == torch.int32
-            and num_tiles <= semaphores.numel()
-        ), f"Need >= {num_tiles} int32 semaphores, got {semaphores.shape}"
         partials = torch.empty(
             num_tiles * split_k * block_m * block_n,
             dtype=torch.float32,
             device=out.device,
         )
+        if semaphores is None:
+            if separate_split_k_reduction:
+                semaphores = out
+            else:
+                semaphores = current_workspace_manager().get_persistent(
+                    "gdn_decode_prep_semaphores",
+                    (NUM_SEMAPHORES,),
+                    torch.int32,
+                    zero_init=True,
+                )
+        if not separate_split_k_reduction:
+            assert (
+                semaphores.shape == (NUM_SEMAPHORES,)
+                and semaphores.dtype == torch.int32
+                and num_tiles <= semaphores.numel()
+            ), f"Need >= {num_tiles} int32 semaphores, got {semaphores.shape}"
     elif semaphores is None:
         semaphores = out
     _gdn_decode_prep_gemm_kernel[(num_gemm_programs + num_seqs * num_conv_blocks,)](
@@ -677,10 +731,26 @@ def gdn_decode_prep(
         BLOCK_N=block_n,
         NUM_K_BLOCKS=num_k_blocks,
         SPLIT_K=split_k,
-        EVEN_K=hidden % _GEMM_BLOCK_K == 0 and num_chunks % split_k == 0,
+        EVEN_K=hidden % block_k == 0 and num_chunks % split_k == 0,
+        BLOCK_K=block_k,
+        SEPARATE_SPLIT_K_REDUCTION=separate_split_k_reduction,
+        NUM_STAGES=num_stages,
         num_warps=_GEMM_NUM_WARPS,
-        num_stages=_GEMM_NUM_STAGES,
+        num_stages=num_stages,
         maxnreg=_GEMM_MAX_REGISTERS,
         **common_kw,
     )
+    if separate_split_k_reduction and split_k > 1:
+        _gdn_decode_prep_reduce_kernel[(num_tiles,)](
+            partials,
+            out,
+            num_tokens,
+            HEADS=num_heads,
+            UPDATES=num_householder,
+            SPLIT_K=split_k,
+            SPLIT_KV=split_kv,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=_GEMM_NUM_WARPS,
+        )
     return _split_decay_beta(out, num_heads, num_householder, split_kv)

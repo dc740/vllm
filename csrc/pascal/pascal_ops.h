@@ -97,6 +97,15 @@ void pascal_gdn_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
                        torch::Tensor& ssm_state_indices, int64_t key_heads,
                        int64_t value_heads);
 
+// ML5 Gated DeltaProduct decode: out [B, heads, 64], packed q/k/v rows with
+// three Householder updates, fp32 state [slots, heads, 64, 128].
+void pascal_gdp_decode(torch::Tensor& out, torch::Tensor& mixed_qkv,
+                       torch::Tensor& decay_logits, torch::Tensor& beta_logits,
+                       torch::Tensor& A_log, torch::Tensor& dt_bias,
+                       torch::Tensor& state, torch::Tensor& ssm_state_indices,
+                       int64_t heads, int64_t num_householder,
+                       std::optional<double> decay_lower_bound);
+
 // Batched fp16 QSA sparse attention over paged K/V. indices is packed as
 // [rows, selection_width + 1], with the final column the valid-entry count.
 void pascal_qsa_sparse_attention(torch::Tensor& out, torch::Tensor& query,
