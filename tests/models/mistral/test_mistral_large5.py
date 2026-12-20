@@ -3128,14 +3128,12 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(mtp_mod, "MistralLarge5MTPModel", _DummyMTPModel)
     monkeypatch.setattr(mtp_mod, "get_draft_quant_config", lambda _cfg: None)
     monkeypatch.setattr(
-        mtp_mod, "ParallelLMHead", lambda *_a, **_kw: torch.nn.Identity()
-    )
-    monkeypatch.setattr(
         mtp_mod, "LogitsProcessor", lambda *_a, **_kw: torch.nn.Identity()
     )
 
-    mtp_mod.MistralLarge5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
+    draft = mtp_mod.MistralLarge5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
 
+    assert draft.lm_head is None
     assert observed["max_model_len"] == 1_048_576
     assert observed["workspace_rows"] == 1_048_576 * 2
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
