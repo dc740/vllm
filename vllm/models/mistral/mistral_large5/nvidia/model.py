@@ -67,6 +67,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     make_layers,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 from vllm.models.mistral.common.layer_pattern import (
     MistralLarge5LayerSpec,
@@ -699,7 +700,7 @@ class MistralLarge5Model(nn.Module):
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
 
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
