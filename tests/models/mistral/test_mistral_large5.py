@@ -747,13 +747,19 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
         _max_prefill_buffer_size,
         indexer_cache_row,
     )
+    from vllm.models.mistral.mistral_large5.nvidia.pascal_indexer import (
+        is_pascal_indexer_supported,
+    )
 
     params = ML5_SIZES[size][0](with_vision=False)
     params["dsa"]["fp8_indexer"] = fp8_indexer
     text = adapt_config_dict(params, defaults={})
     head_dim, dtype = indexer_cache_row(text)
+    pascal_bf16 = text.index_head_dim == 128 and is_pascal_indexer_supported()
+    fp8_row = (text.index_head_dim + text.index_head_dim // 128 * 4, torch.uint8)
+    bf16_row = (text.index_head_dim, torch.bfloat16)
     assert (head_dim, dtype) == (
-        (132, torch.uint8) if fp8_indexer else (128, torch.bfloat16)
+        fp8_row if fp8_indexer and not pascal_bf16 else bf16_row
     )
 
     def vllm_config(hf_text_config: Any) -> SimpleNamespace:
