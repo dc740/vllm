@@ -45,6 +45,13 @@ TORCH_LIBRARY_FRAGMENT(_pascal_C, ops) {
   ops.impl("mxfp4_moe_gemv", torch::kCUDA, &mxfp4_moe_gemv);
 
   ops.def(
+      "mxfp4_moe_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
+      "Tensor weight_scales, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, Tensor? topk_weights, "
+      "int input_row_div) -> ()");
+  ops.impl("mxfp4_moe_prefill_gemm", torch::kCUDA, &mxfp4_moe_prefill_gemm);
+
+  ops.def(
       "w8a8_prefill_gemm(Tensor! out, Tensor x, Tensor weight, "
       "Tensor weight_scales, Tensor? bias) -> ()");
   ops.impl("w8a8_prefill_gemm", torch::kCUDA, &w8a8_prefill_gemm);

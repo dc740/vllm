@@ -57,6 +57,18 @@ void mxfp4_moe_gemv(torch::Tensor& out, torch::Tensor& x, torch::Tensor& weight,
                     const std::optional<torch::Tensor>& topk_weights,
                     int64_t input_row_div);
 
+// Grouped multi-row MXFP4 MoE prefill GEMM. Same packed weight, scale,
+// route-output and input_row_div contract as mxfp4_moe_gemv, but consumes
+// moe_align_block_size metadata at block size eight and reuses each decoded
+// weight element across the token rows in its routing block.
+void mxfp4_moe_prefill_gemm(torch::Tensor& out, torch::Tensor& x,
+                            torch::Tensor& weight, torch::Tensor& weight_scales,
+                            torch::Tensor& sorted_token_ids,
+                            torch::Tensor& expert_ids,
+                            torch::Tensor& num_tokens_post_padded,
+                            const std::optional<torch::Tensor>& topk_weights,
+                            int64_t input_row_div);
+
 // W8A8 grouped dp4a prefill GEMM: dynamically quantizes x[M,K] fp16 per token
 // per 64-channel group and multiplies by the int8 weight [N,kpad] with fp32
 // group scales [N,kpad/64]. Output is fp16 [M,N]; bias is an optional fp16
