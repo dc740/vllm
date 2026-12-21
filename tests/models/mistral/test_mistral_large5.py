@@ -3869,6 +3869,35 @@ def _mxfp4_moe_gemv_cpu_reference(
         out[route] = val.to(torch.float16)
 
 
+def _mxfp4_moe_prefill_cpu_reference(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    input_row_div: int,
+) -> None:
+    """Host model of the sm61 grouped MXFP4 prefill op contract."""
+    w32 = _decode_mxfp4_reference(weight, weight_scales)
+    x32 = x.float()
+    route_weights = None if topk_weights is None else topk_weights.reshape(-1)
+    for pos in range(int(num_tokens_post_padded.item())):
+        route = int(sorted_token_ids[pos])
+        if route >= out.size(0):
+            continue
+        expert = int(expert_ids[pos // 8])
+        if expert < 0:
+            out[route].zero_()
+            continue
+        val = x32[route // input_row_div] @ w32[expert].T
+        if route_weights is not None:
+            val = val * route_weights[route].float()
+        out[route] = val.to(torch.float16)
+
+
 def _pascal_mxfp4_test_experts(
     monkeypatch: pytest.MonkeyPatch,
     local_experts: int = 2,
@@ -3895,6 +3924,7 @@ def _pascal_mxfp4_test_experts(
         lambda family: family == 60,
     )
     monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_GEMV", "1")
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_PREFILL_GEMM", "1")
     moe_config = FusedMoEConfig(
         num_experts=3,
         experts_per_token=2,
@@ -4039,6 +4069,127 @@ def test_ml5_pascal_mxfp4_gemv_apply_matches_reference(
     torch.testing.assert_close(output, reference, rtol=2e-3, atol=3e-2)
 
 
+def test_ml5_pascal_mxfp4_prefill_dispatch_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The multi-row sm61 kernel takes only fp16 prefill shapes and linear scales."""
+    mx, experts = _pascal_mxfp4_test_experts(monkeypatch)
+    hidden, intermediate, local_experts = 96, 64, 2
+    w1 = torch.randint(
+        0, 256, (local_experts, intermediate, hidden // 2), dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (local_experts, hidden, intermediate // 2), dtype=torch.uint8
+    )
+    hidden_states = torch.randn(9, hidden, dtype=torch.float16)
+    topk_weights = torch.rand(9, 2, dtype=torch.float32)
+
+    assert experts._use_pascal_prefill(hidden_states, w1, w2, topk_weights, None, None)
+
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_PREFILL_GEMM", "0")
+    assert not experts._use_pascal_prefill(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+    monkeypatch.setenv("VLLM_PASCAL_MXFP4_MOE_PREFILL_GEMM", "1")
+
+    # Decode-size batches remain on the grouped GEMV even during chunked prefill.
+    assert not experts._use_pascal_prefill(
+        torch.randn(8, hidden, dtype=torch.float16), w1, w2, topk_weights, None, None
+    )
+    assert not experts._use_pascal_prefill(
+        hidden_states.to(torch.bfloat16), w1, w2, topk_weights, None, None
+    )
+    assert not experts._use_pascal_prefill(
+        hidden_states, w1, w2, topk_weights.half(), None, None
+    )
+    _, cu_te_experts = _pascal_mxfp4_test_experts(
+        monkeypatch, scale_dtype=torch.float32
+    )
+    assert not cu_te_experts._use_pascal_prefill(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+    monkeypatch.setattr(
+        mx.current_platform,
+        "is_device_capability_family",
+        lambda family: False,
+    )
+    assert not experts._use_pascal_prefill(
+        hidden_states, w1, w2, topk_weights, None, None
+    )
+
+
+def test_ml5_pascal_mxfp4_prefill_apply_matches_reference(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The grouped-prefill apply path feeds w1/w2 with block-eight metadata."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2
+
+    mx, experts = _pascal_mxfp4_test_experts(monkeypatch)
+    local_experts, tokens, topk, intermediate, hidden = 2, 9, 2, 64, 96
+    w1 = torch.randint(
+        0, 256, (local_experts, intermediate, hidden // 2), dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (local_experts, hidden, intermediate // 2), dtype=torch.uint8
+    )
+    monkeypatch.setattr(mx, "moe_align_block_size", _align_block_size_reference)
+    monkeypatch.setattr(
+        mx.ops, "mxfp4_moe_prefill_gemm", _mxfp4_moe_prefill_cpu_reference
+    )
+    monkeypatch.setattr(
+        mx.ops,
+        "moe_sum",
+        lambda input, output, topk_ids=None, expert_map=None: output.copy_(
+            input.float().sum(dim=1).to(output.dtype)
+        ),
+    )
+
+    torch.manual_seed(6)
+    hidden_states = torch.randn(tokens, hidden, dtype=torch.float16)
+    topk_ids = torch.randint(0, 3, (tokens, topk), dtype=torch.int32)
+    topk_weights = torch.rand(tokens, topk, dtype=torch.float32)
+    expert_map = torch.tensor([0, -1, 1], dtype=torch.int32)
+    output = torch.full((tokens, hidden), torch.nan, dtype=torch.float16)
+    workspace13 = torch.zeros((tokens, topk, hidden), dtype=torch.float16)
+    workspace2 = torch.zeros_like(workspace13)
+    experts.apply(
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
+        3,
+        expert_map,
+        None,
+        None,
+        workspace13,
+        workspace2,
+        None,
+        False,
+    )
+
+    w1_ref = _decode_mxfp4_reference(w1, experts.w1_scale)
+    w2_ref = _decode_mxfp4_reference(w2, experts.w2_scale)
+    reference_acc = torch.zeros(tokens, hidden, dtype=torch.float32)
+    for token in range(tokens):
+        for slot in range(topk):
+            local_expert = expert_map[topk_ids[token, slot]].item()
+            if local_expert < 0:
+                continue
+            gemm1 = (hidden_states[token].float() @ w1_ref[local_expert].T).to(
+                torch.float16
+            )
+            activated = clamped_relu2(gemm1, 16.0)
+            gemm2 = (activated.float() @ w2_ref[local_expert].T).to(torch.float16)
+            contribution = (gemm2.float() * topk_weights[token, slot]).to(torch.float16)
+            reference_acc[token] += contribution.float()
+    reference = reference_acc.to(torch.float16)
+    torch.testing.assert_close(output, reference, rtol=2e-3, atol=3e-2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_ml5_pascal_mxfp4_moe_gemv_matches_fp32_reference():
     """The sm61 grouped MXFP4 GEMV reproduces decode matmuls in fp32."""
@@ -4096,6 +4247,94 @@ def test_ml5_pascal_mxfp4_moe_gemv_matches_fp32_reference():
                 assert torch.isfinite(out).all()
                 torch.testing.assert_close(
                     out.float().cpu(), expected, rtol=2e-2, atol=2e-2
+                )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_ml5_pascal_mxfp4_moe_prefill_matches_fp32_reference():
+    """The sm61 multi-row MXFP4 GEMM handles ragged expert blocks in fp32."""
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda")
+    topk = 2
+    batch = 16
+    rows = batch * topk
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    counts = [1, 2, 3, 4, 5, 8, 9]
+    E = len(counts)
+    varied_experts = torch.cat(
+        [
+            torch.full((count,), expert, dtype=torch.int32)
+            for expert, count in enumerate(counts)
+        ]
+    )
+    assert varied_experts.numel() == rows
+
+    for N, K, input_div in ((67, 160, topk), (45, 288, 1)):
+        packed = torch.randint(0, 256, (E, N, K // 2), generator=gen, dtype=torch.uint8)
+        scales = torch.randint(
+            120, 126, (E, N, K // 32), generator=gen, dtype=torch.uint8
+        )
+        # Cover the E8M0 subnormal, minimum normal, unity-scale, all-zero
+        # weights, and every sign/magnitude code in the first rows.
+        scales[1, 0, 0] = 0
+        scales[2, 0, 0] = 1
+        scales[3, 0, 0] = 127
+        packed[0, 0].zero_()
+        packed[4, 0, :8] = torch.tensor(
+            [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE], dtype=torch.uint8
+        )
+        w32 = _decode_mxfp4_reference(packed, scales)
+        packed_dev, scales_dev = packed.to(device), scales.to(device)
+
+        x = torch.randn(rows, K, generator=gen, dtype=torch.float32)
+        x[:, ::17] *= 8.0
+        x[:, 1::19] *= -0.125
+        x = x.half().to(device)
+
+        for routing in ("varied", "single_expert", "invalid_expert"):
+            if routing == "varied" or routing == "invalid_expert":
+                topk_ids = varied_experts.view(batch, topk)
+            else:
+                topk_ids = torch.full((batch, topk), E - 1, dtype=torch.int32)
+            sorted_cpu, experts_cpu, post_cpu = _align_block_size_reference(
+                topk_ids, 8, E, None
+            )
+            if routing == "invalid_expert":
+                experts_cpu[0] = -1
+            sorted_ids = sorted_cpu.to(device)
+            expert_ids = experts_cpu.to(device)
+            num_post = post_cpu.to(device)
+            weights = torch.rand(rows, generator=gen, dtype=torch.float32).to(device)
+
+            for use_weights in (False, True):
+                out = torch.full((rows, N), torch.nan, dtype=torch.half, device=device)
+                ops.mxfp4_moe_prefill_gemm(
+                    out,
+                    x,
+                    packed_dev,
+                    scales_dev,
+                    sorted_ids,
+                    expert_ids,
+                    num_post,
+                    weights if use_weights else None,
+                    input_div,
+                )
+                expected = torch.zeros(rows, N, dtype=torch.float32)
+                for pos in range(int(post_cpu.item())):
+                    route = int(sorted_cpu[pos].item())
+                    if route >= rows:
+                        continue
+                    expert = int(experts_cpu[pos // 8].item())
+                    if expert < 0:
+                        continue
+                    val = x[route // input_div].float().cpu() @ w32[expert].T
+                    if use_weights:
+                        val = val * weights[route].item()
+                    expected[route] = val
+                assert torch.isfinite(out).all()
+                torch.testing.assert_close(
+                    out.float().cpu(), expected, rtol=2e-3, atol=3e-2
                 )
 
 

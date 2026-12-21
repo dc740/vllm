@@ -37,14 +37,23 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 MXFP4_BLOCK_SIZE = 32
-# Largest decode batch served by the sm61 grouped GEMV; larger batches keep
-# the tl.dot kernel, whose 16-row tile padding prefill amortizes.
+# Largest decode batch served by the sm61 grouped GEMV. Larger batches use
+# the grouped prefill kernel with routing blocks of eight token rows.
 _MXFP4_GEMV_MAX_TOKENS = 8
+_MXFP4_PREFILL_BLOCK_M = 8
 
 
 def _pascal_mxfp4_gemv_enabled() -> bool:
     return (
         os.getenv("VLLM_PASCAL_MXFP4_MOE_GEMV", "1") == "1"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(60)
+    )
+
+
+def _pascal_mxfp4_prefill_enabled() -> bool:
+    return (
+        os.getenv("VLLM_PASCAL_MXFP4_MOE_PREFILL_GEMM", "1") == "1"
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(60)
     )
@@ -468,6 +477,109 @@ class Mxfp4TritonExperts(mk.FusedMoEExpertsModular):
         )
         self.moe_sum(intermediate_cache3, output, topk_ids, expert_map)
 
+    def _use_pascal_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+    ) -> bool:
+        if (
+            hidden_states.size(0) <= _MXFP4_GEMV_MAX_TOKENS
+            or hidden_states.dtype != torch.float16
+            or not hidden_states.is_contiguous()
+            or a1q_scale is not None
+            or a2_scale is not None
+            or topk_weights.dtype != torch.float32
+            or not topk_weights.is_contiguous()
+            or hidden_states.data_ptr() % 16 != 0
+            or w1.data_ptr() % 16 != 0
+            or w2.data_ptr() % 16 != 0
+            or not _pascal_mxfp4_prefill_enabled()
+        ):
+            return False
+        E = w1.shape[0]
+        return (
+            w1.dtype == w2.dtype == torch.uint8
+            and self.w1_scale is not None
+            and self.w2_scale is not None
+            and self.w1_scale.dtype == self.w2_scale.dtype == torch.uint8
+            and w1.is_contiguous()
+            and w2.is_contiguous()
+            and self.w1_scale.is_contiguous()
+            and self.w2_scale.is_contiguous()
+            and w1.dim() == w2.dim() == 3
+            and w2.size(0) == E
+            and w1.size(2) * 2 == hidden_states.size(1)
+            and w2.size(2) * 2 == w1.size(1)
+            and w1.size(2) % 16 == 0
+            and w2.size(2) % 16 == 0
+            and self.w1_scale.shape == (E, w1.size(1), w1.size(2) // 16)
+            and self.w2_scale.shape == (E, w2.size(1), w2.size(2) // 16)
+        )
+
+    def _apply_pascal_prefill(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        apply_router_weight_on_input: bool,
+    ):
+        E, num_tokens, N, K, top_k_num = self.moe_problem_size(
+            hidden_states, w1, w2, topk_ids
+        )
+        if global_num_experts == -1:
+            global_num_experts = E
+        activation_out_dim = self.adjust_N_for_activation(N, activation)
+
+        intermediate_cache1 = _resize_cache(workspace2, (num_tokens, top_k_num, N))
+        intermediate_cache2 = _resize_cache(
+            workspace13, (num_tokens * top_k_num, activation_out_dim)
+        )
+        intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
+
+        num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, _MXFP4_PREFILL_BLOCK_M, num_align_experts, expert_map
+        )
+
+        ops.mxfp4_moe_prefill_gemm(
+            intermediate_cache1.view(-1, N),
+            hidden_states,
+            w1,
+            self.w1_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None,
+            top_k_num,
+        )
+        self.activation(
+            activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+        ops.mxfp4_moe_prefill_gemm(
+            intermediate_cache3.view(-1, K),
+            intermediate_cache2,
+            w2,
+            self.w2_scale,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            None if apply_router_weight_on_input else topk_weights,
+            1,
+        )
+        self.moe_sum(intermediate_cache3, output, topk_ids, expert_map)
+
     def apply(
         self,
         output: torch.Tensor,
@@ -508,6 +620,24 @@ class Mxfp4TritonExperts(mk.FusedMoEExpertsModular):
             hidden_states, w1, w2, topk_weights, a1q_scale, a2_scale
         ):
             return self._apply_pascal_decode(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                workspace13,
+                workspace2,
+                apply_router_weight_on_input,
+            )
+
+        if self._use_pascal_prefill(
+            hidden_states, w1, w2, topk_weights, a1q_scale, a2_scale
+        ):
+            return self._apply_pascal_prefill(
                 output,
                 hidden_states,
                 w1,
