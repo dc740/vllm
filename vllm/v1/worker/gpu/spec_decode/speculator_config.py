@@ -308,9 +308,17 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         """Build the picklable transform applied before draft architecture parsing."""
         from vllm.config import SpeculativeConfig
 
+        # A draft loaded from the target checkpoint itself quantizes the shared
+        # weights with the target's config; a separate checkpoint keeps its own.
+        target = spec.target_model_config
+        shares_target_checkpoint = spec.model is not None and spec.model in (
+            target.model,
+            target.model_weights,
+        )
         return SpeculativeConfig.compose_draft_hf_overrides(
-            spec.target_model_config.hf_overrides,
+            target.hf_overrides,
             cls.transformers_backend_hf_overrides(spec),
+            include_quantization_config=shares_target_checkpoint,
         )
 
     @classmethod

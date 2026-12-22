@@ -1368,14 +1368,27 @@ class SpeculativeConfig:
     @staticmethod
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
+        *,
+        include_quantization_config: bool = False,
     ) -> dict[str, Any]:
-        """Keep rope-relevant keys, including those nested under VL wrappers."""
+        """Keep rope-relevant keys, including those nested under VL wrappers.
+
+        `quantization_config` is weight-loading rather than positional
+        configuration, so it is selected only for drafts that load the
+        target's own weights (include_quantization_config); a separate draft
+        checkpoint keeps its own.
+        """
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _ROPE_HF_OVERRIDE_KEYS:
+            if key in _ROPE_HF_OVERRIDE_KEYS or (
+                include_quantization_config and key == "quantization_config"
+            ):
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
-                nested = SpeculativeConfig._select_draft_hf_overrides(value)
+                nested = SpeculativeConfig._select_draft_hf_overrides(
+                    value,
+                    include_quantization_config=include_quantization_config,
+                )
                 if nested:
                     selected[key] = nested
         return selected
@@ -1408,6 +1421,8 @@ class SpeculativeConfig:
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        *,
+        include_quantization_config: bool = False,
     ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
@@ -1421,7 +1436,10 @@ class SpeculativeConfig:
         `text_config`) must reach the draft or a YaRN-style target override
         leaves the draft on native rope (#58080). `max_position_embeddings`
         stays target-only so the draft max-model-len clamp keeps holding
-        (#63909).
+        (#63909). `quantization_config` reaches the draft only with
+        include_quantization_config, for drafts loading the target's own
+        weights; without it a same-checkpoint draft re-resolves the
+        quantization backend's defaults instead of the target's config.
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
@@ -1443,7 +1461,8 @@ class SpeculativeConfig:
             )
 
         draft_overrides = SpeculativeConfig._select_draft_hf_overrides(
-            target_hf_overrides
+            target_hf_overrides,
+            include_quantization_config=include_quantization_config,
         )
         if not draft_overrides:
             return functools.partial(

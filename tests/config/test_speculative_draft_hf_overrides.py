@@ -549,3 +549,113 @@ def test_mtp_draft_architecture_follows_target_model_impl(
     draft = speculative_config.draft_model_config
     assert draft.architecture == architecture
     assert draft.hf_config.n_predict == 1
+
+
+_QWEN4_QUANTIZATION_OVERRIDE = {
+    "quant_method": "w8a16_pascal",
+    "group_size": 64,
+    "gpu_resident_experts": True,
+}
+
+
+@pytest.mark.cpu_test
+def test_quantization_config_stays_target_only_without_the_flag():
+    """Weight-loading config is not positional: like other target-specific
+    keys it is stripped unless the draft shares the target checkpoint."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"quantization_config": _QWEN4_QUANTIZATION_OVERRIDE}
+    )
+    hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
+    assert hf_config.architectures == ["DeepSeekMTPModel"]
+    assert getattr(hf_config, "quantization_config", None) is None
+
+
+@pytest.mark.cpu_test
+def test_quantization_config_reaches_the_draft_with_the_flag():
+    """A same-checkpoint draft quantizes the shared weights with the target's
+    config; without it the backend re-resolves its own defaults instead."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"quantization_config": _QWEN4_QUANTIZATION_OVERRIDE},
+        include_quantization_config=True,
+    )
+    hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
+    assert hf_config.quantization_config["group_size"] == 64
+    assert hf_config.quantization_config["gpu_resident_experts"] is True
+
+
+def _capture_draft_hf_overrides(
+    target_model: str,
+    draft_model: str | None,
+    hf_overrides,
+) -> tuple:
+    draft_hf_config = _make_hf_config(
+        architectures=["Qwen4ExpMTP"],
+        model_type="qwen4_exp_mtp",
+        n_predict=1,
+    )
+    draft = MagicMock(
+        hf_config=draft_hf_config,
+        hf_text_config=draft_hf_config,
+        architectures=draft_hf_config.architectures,
+        max_model_len=128,
+        speculator_config_class=None,
+    )
+    draft.registry.inspect_model_cls.return_value = (None, "Qwen4ExpMTP")
+    target = MagicMock(
+        model=target_model,
+        model_weights="",
+        max_model_len=128,
+        quantization=None,
+        hf_overrides=hf_overrides,
+    )
+    target.hf_config.model_type = "qwen4_exp"
+    target.using_transformers_backend.return_value = False
+
+    with patch("vllm.config.ModelConfig", return_value=draft) as model_config:
+        config = SpeculativeConfig(
+            model=draft_model,
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+        )
+    return model_config.call_args.kwargs["hf_overrides"], config
+
+
+@pytest.mark.cpu_test
+def test_same_model_mtp_draft_inherits_target_quantization_config():
+    """Same-model MTP resolves the draft to the target checkpoint, so the
+    target's quantization override must reach the draft config: the draft's
+    experts are the target's, quantized the same way."""
+    hf_overrides, config = _capture_draft_hf_overrides(
+        "target", None, {"quantization_config": _QWEN4_QUANTIZATION_OVERRIDE}
+    )
+    assert config.model == "target"
+    hf_config = hf_overrides(
+        _make_hf_config(
+            architectures=["Qwen4ExpForCausalLM"],
+            model_type="qwen4_exp",
+            hc_count=1,
+            num_nextn_predict_layers=1,
+        )
+    )
+    assert hf_config.quantization_config["group_size"] == 64
+
+
+@pytest.mark.cpu_test
+def test_separate_draft_keeps_its_own_quantization_config():
+    """An explicit draft checkpoint is not the target's weights: the target's
+    quantization override must not replace the draft's own."""
+    hf_overrides, config = _capture_draft_hf_overrides(
+        "target", "other_draft", {"quantization_config": _QWEN4_QUANTIZATION_OVERRIDE}
+    )
+    assert config.model == "other_draft"
+    hf_config = hf_overrides(
+        _make_hf_config(
+            architectures=["Qwen4ExpMTP"],
+            model_type="qwen4_exp_mtp",
+            hc_count=1,
+            num_nextn_predict_layers=1,
+        )
+    )
+    assert getattr(hf_config, "quantization_config", None) is None
