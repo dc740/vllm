@@ -16,6 +16,24 @@ from vllm.utils.math_utils import round_up
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
 
+# Worst-case prefill logits workspace per device, kept allocated across calls:
+# every layer reuses it, so the large uniform allocation never returns to the
+# caching allocator. Allocating it per call churned it once per layer per
+# step, and smaller interleaved allocations split the cached blocks until a
+# contiguous chunk fit nowhere, even with device memory free. Layers use it in
+# stream order, so one buffer per device is enough.
+_PREFILL_LOGITS_WORKSPACES: dict[torch.device, torch.Tensor] = {}
+
+
+def _prefill_logits_workspace(
+    reference: torch.Tensor, budget_bytes: int
+) -> torch.Tensor:
+    workspace = _PREFILL_LOGITS_WORKSPACES.get(reference.device)
+    if workspace is None or workspace.nbytes < budget_bytes:
+        workspace = reference.new_empty(budget_bytes // 4, dtype=torch.float32)
+        _PREFILL_LOGITS_WORKSPACES[reference.device] = workspace
+    return workspace
+
 
 @triton.jit
 def _qsa_mqa_paged_uniform_kernel(
@@ -750,7 +768,7 @@ def qsa_select_paged_prefill(
     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
 
     budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
-    logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
+    logits_workspace = _prefill_logits_workspace(q, budget_bytes)
 
     topk_workspace = torch.empty(
         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device

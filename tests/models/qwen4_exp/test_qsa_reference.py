@@ -2327,3 +2327,22 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
                 rope_cache[block, position % 4, 0],
                 position_row(request, position).to("cuda"),
             )
+
+
+def test_prefill_logits_workspace_is_shared_and_stable() -> None:
+    """The worst-case prefill logits workspace is allocated once per device
+    and reused across calls. Allocating it per call churned the large uniform
+    block through the caching allocator once per layer per step, and smaller
+    interleaved allocations split the cached blocks until a contiguous chunk
+    fit nowhere, even with device memory free."""
+    reference = torch.empty(4)
+    first = qsa_indexer_ops._prefill_logits_workspace(reference, 4096)
+    assert first.dtype == torch.float32
+    assert first.nbytes >= 4096
+    assert qsa_indexer_ops._prefill_logits_workspace(reference, 4096) is first
+    # A smaller budget reuses the same workspace; a larger one replaces it,
+    # and the replacement stays cached afterwards.
+    assert qsa_indexer_ops._prefill_logits_workspace(reference, 2048) is first
+    grown = qsa_indexer_ops._prefill_logits_workspace(reference, 8192)
+    assert grown is not first
+    assert qsa_indexer_ops._prefill_logits_workspace(reference, 4096) is grown
