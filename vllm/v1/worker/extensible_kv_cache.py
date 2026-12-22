@@ -62,19 +62,21 @@ logger = init_logger(__name__)
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
 _cap = current_platform.get_device_capability()
-_pascal_cuda = (
-    current_platform.is_cuda() and _cap is not None and _cap.major < 7
-)
-KV_CACHE_MARGIN_FLOOR_BYTES = (
-    (3 if current_platform.is_rocm() else 1) << (28 if _pascal_cuda else 30)
+_pascal_cuda = current_platform.is_cuda() and _cap is not None and _cap.major < 7
+KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << (
+    28 if _pascal_cuda else 30
 )
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
-# most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
+# most 0.17 GiB on MI355 and not at all on GB200. Torch's allowance covers the
+# measured transient only while the margin contains this reserve, so pre-Volta
+# CUDA scales the reserve with its smaller floor.
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << (
+    28 if _pascal_cuda else 29
+)
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1

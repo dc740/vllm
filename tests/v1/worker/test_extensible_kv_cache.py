@@ -241,6 +241,17 @@ def test_measure_kv_cache_bytes():
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
 
 
+def test_margin_floor_contains_the_non_torch_reserve():
+    """Torch may grow its reservation by the margin less the non-torch reserve,
+    so when the floor does not contain the reserve the allowance falls short
+    of even the measured transient peak the sizing keeps free in full, and the
+    first large serving workspace hits torch's cap with device memory free."""
+    assert (
+        extensible_kv_cache.KV_CACHE_MARGIN_FLOOR_BYTES
+        >= extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    )
+
+
 @requires_cuda
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
